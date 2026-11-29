@@ -242,3 +242,11 @@ export function pullConflictRule(pull: { repo: string; ref: string; files: strin
     "version that keeps both sides' intent, remove every marker, and check the project still builds. Never run git " +
     'merge/commit/checkout/reset: the office concludes the merge when it commits your edits.';
 }
+
+/** A role pulled into a ticket to fix review/test items in its area (the plan did not task it): what the ticket is. */
+export function joinPrompt(title: string, plan?: Plan): string {
+  const body = [`Ticket: ${title}`,
+    plan ? `Plan: ${plan.summary}\n${plan.tasks.map(t => `- [${t.role}] ${t.text}`).join('\n')}` : ''].filter(Boolean).join('\n');
+  return `You are joining this ticket to fix the items below, which are in your area. The rest of the team has done the ` +
+    `planned work already; change only what these items need. ${DATA_RULE}\n${block('ticket', body)}\n\n`;
+}

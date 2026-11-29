@@ -334,7 +334,7 @@ describe('ClaudeOrchestrator', () => {
     o.decide(t2.id, 'stuck', 'cancel');
     await o.idle();
     expect(o.find(t2.id)!.status).toBe('cancelled');
-  });
+  }, 30_000); // three review rounds + a retry: ~5 s on a busy machine, over vitest's default 5 s
 
   it('QA failures bounce to the owning dev; unassigned items go to the PM feed', async () => {
     const o = make();
@@ -574,6 +574,23 @@ describe('ClaudeOrchestrator', () => {
     expect(b).toHaveLength(1);
     expect(b[0].o.prompt).toContain('secret leak');
     expect(b[0].o.prompt).toContain('scope');
+  });
+
+  it('an item for an editable team role the plan did not task goes to that role (briefed on the ticket), not the writer', async () => {
+    const o = make();
+    runner.script = (c, n) => c.kind === 'review' && n === 1
+      ? { result: fence({ approved: false, issues: [{ role: 'frontend', file: 'components/Timeline.tsx', note: "end: '2022-05'" }] }) }
+      : c.kind === 'plan' ? { result: fence({ ...PLAN, summary: 'Tighten the copy', tasks: [{ role: 'writer', text: 'Copy deck', files: [] }, { role: 'techlead', text: 'Review', files: [] }] }) }
+        : undefined;
+    await toFinal(o, repo, ['pm', 'frontend', 'techlead', 'writer']);
+    expect(runner.of('writer', 'bounce')).toHaveLength(0);
+    const fe = runner.of('frontend', 'bounce');
+    expect(fe).toHaveLength(1);
+    expect(fe[0].o.prompt).toContain('You are joining this ticket');
+    expect(fe[0].o.prompt).toContain('Tighten the copy');
+    expect(fe[0].o.prompt).toContain("components/Timeline.tsx: end: '2022-05'");
+    expect(fe[0].o.prompt).not.toContain('[for frontend]');
+    expect(fe[0].o.resume).toBeUndefined();
   });
 
   it('issues for a tasked editable role go to that role only', async () => {

@@ -16,7 +16,7 @@ import { MAX_TURNS, ROLE_TOOLS } from '../claude/roles';
 import {
   bouncePrompt, CONTINUE, deliverNotesPrompt, diffSummary, fixJsonPrompt, followUpPrompt, planPrompt, previousContext,
   projectDocsRule, repoContext, reviewPrompt, SHARED_MODULES_RULE, stagePrompt, teamMemoryBlock, testPrompt, withOwnerNotes,
-  pullConflictRule,
+  pullConflictRule, joinPrompt,
 } from '../claude/prompts';
 import type { MemoryStore } from '../memory';
 import { Installer, needsApproval, parseInstallRequests } from '../installer';
@@ -870,13 +870,16 @@ export class ClaudeOrchestrator implements Orchestrator {
   }
 
   /**
-   * Route review/test issues to roles that can fix them: tasked editable roles keep theirs (qa only for test files
-   * flagged by review); everything else (pm, reviewers, untasked or off-team roles) goes to every tasked builder.
+   * Route review/test issues to roles that can fix them: an editable role on the team keeps its items even when the
+   * plan did not task it (e.g. a frontend fix found on a writer-only ticket: the writer would not touch component
+   * code, so the item would bounce until the ticket is stuck); qa keeps test files flagged by review. Everything else
+   * (pm, reviewers, off-team roles) goes to every tasked builder.
    */
   private route(run: Run, stage: BounceFrom, issues: Issue[]): Issue[] {
     const tasked = this.tasked(run);
-    const can = (i: Issue) => tasked.has(i.role) && (EDITORS.includes(i.role)
-      || (i.role === 'qa' && stage === 'review' && !!i.file && TEST_FILE.test(i.file)));
+    const team = run.project.team;
+    const can = (i: Issue) => (EDITORS.includes(i.role) && team.includes(i.role))
+      || (tasked.has(i.role) && i.role === 'qa' && stage === 'review' && !!i.file && TEST_FILE.test(i.file));
     let fixers = this.rolesFor(run, 'build');
     if (!fixers.length) fixers = [...tasked].filter(r => EDITORS.includes(r));
     const out: Issue[] = [];
@@ -1035,7 +1038,9 @@ export class ClaudeOrchestrator implements Orchestrator {
       const mine = issues.filter(i => i.role === role);
       const notes = this.takeNotes(run, role);
       const extra = notes.length ? mine.concat(notes.map(n => ({ role, note: `Owner: ${n}` }))) : mine;
-      return this.exec(run, role, 'build', run.ws!.path, bouncePrompt(extra), run.sessions[role]);
+      // a role joining now (no session: the plan did not task it) gets the ticket, plan and repo context first
+      const prompt = run.sessions[role] ? bouncePrompt(extra) : this.ctx(run, joinPrompt(run.ticket.title, run.plan) + bouncePrompt(extra), role);
+      return this.exec(run, role, 'build', run.ws!.path, prompt, run.sessions[role]);
     }));
     this.alive(run);
     run.idleBounce = !(await this.commit(run, `office: fixes (${owners.join(', ')})`));
