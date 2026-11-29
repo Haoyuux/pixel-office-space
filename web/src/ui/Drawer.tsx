@@ -12,13 +12,14 @@ import { Changes } from './Changes';
 import { GitBanner } from './GitBanner';
 import { PlanView } from './PlanView';
 import { PipelineBar } from './PipelineBar';
+import { EtaBar } from './EtaBar';
 import { TeamDialog } from './TeamDialog';
 import { rootOf, threadOf, threadsOf } from './threads';
 import { PastConversations, threadTitle, visibleThreads } from './PastConversations';
 import { loadHistory } from '../state/socket';
 import { MemoryPanel } from './MemoryPanel';
 import { DevServerPanel, RunButton, isLive, runIntent, startDevServer, stopDevServer } from './DevServer';
-import { PushButton, pushIntent, pushProject } from './Push';
+import { PullButton, PushButton, pullIntent, pullProject, pushIntent, pushProject } from './Push';
 
 export const DRAWER_WIDTH = 560;
 /** Full-screen chat: most of the window, a strip of the office stays visible on the left. */
@@ -54,6 +55,9 @@ export function Drawer({ projectId }: { projectId: string }) {
   // a deleted conversation is closed (back to the welcome view)
   const openRoot = pickedRoot && !meta[pickedRoot]?.deleted ? pickedRoot : undefined;
   const thread = useMemo(() => (openRoot ? threadOf(openRoot, all) : []), [openRoot, all]);
+  /** A ticket of this project working in another conversation: its progress shows here too (click opens it). */
+  const elsewhere = useMemo(() => Object.values(all).find(t => t.projectId === project.id && isActive(t) && ticketKind(t) === 'ticket'
+    && !thread.some(x => x.id === t.id)), [all, project.id, thread]);
   /** The latest ticket of the conversation: header, pipeline, raw log, and what the composer continues. */
   const shown = thread[thread.length - 1];
   const latestWith = (has: (t: Ticket) => boolean) => [...thread].reverse().find(has) ?? shown;
@@ -211,6 +215,7 @@ export function Drawer({ projectId }: { projectId: string }) {
         return (await stopDevServer(project.id)) ?? 'Stopping the dev server';
       }
       case 'push': return (await pushProject(project.id)).text;
+      case 'pull': return (await pullProject(project.id)).text;
       case 'model': {
         const m = arg.toLowerCase();
         if (!isModel(m)) return `Unknown model — pick ${Object.keys(MODEL_DESC).join(', ')}`;
@@ -220,6 +225,11 @@ export function Drawer({ projectId }: { projectId: string }) {
         const a = arg.toLowerCase();
         if (a && a !== 'on' && a !== 'off') return 'Use /autopilot, /autopilot on or /autopilot off';
         return setAutopilot(a ? a === 'on' : !project.autopilot);
+      }
+      case 'direct': {
+        const a = arg.toLowerCase();
+        if (a && a !== 'on' && a !== 'off') return 'Use /direct, /direct on or /direct off';
+        return setDirect(a ? a === 'on' : !project.direct);
       }
       default: return;
     }
@@ -233,6 +243,9 @@ export function Drawer({ projectId }: { projectId: string }) {
     if (u && typeof u === 'object' && u.id === project.id) useOffice.setState(s => ({ projects: { ...s.projects, [u.id]: u } }));
     return null;
   };
+  const setDirect = async (on: boolean): Promise<string> => (await patchProject({ direct: on }))
+    ?? (on ? 'Work in my folder on: the team edits your project directly, so ▶ Run shows changes as they are made. No approvals; each ticket ends with one commit. Applies from the next ticket.'
+      : 'Work in my folder off: each ticket works on its own branch and merges when it is done (safer: your folder only changes at the end).');
   const setAutopilot = async (on: boolean): Promise<string> => (await patchProject({ autopilot: on }))
     ?? (on ? 'Autopilot on: plans, package installs and final merges are approved for you; a stuck ticket gets one extra round, then waits for you.'
       : 'Autopilot off: the team waits for your approval again.');
@@ -253,11 +266,15 @@ export function Drawer({ projectId }: { projectId: string }) {
           {project.model && project.model !== 'default' && (
             <span className="po-badge po-model" title="Claude model for this project's runs (change it with /model)">{project.model}</span>
           )}
+          {project.direct && (
+            <span className="po-badge po-direct" title="Work in my folder: the team edits your project directly and ▶ Run shows it live; no approvals, one commit per ticket (turn it off with /direct off)">in my folder</span>
+          )}
           {project.autopilot && (
             <span className="po-badge po-autopilot" title="Autopilot: tickets run without asking (turn it off with /autopilot off)">autopilot</span>
           )}
           <span className={`po-badge ${mode}`} title="Who works this project's tickets (change it in Team)">{mode === 'claude' ? 'Claude Code' : 'Simulated'}</span>
           <RunButton projectId={project.id} onOpen={() => setTab('run')} />
+          <PullButton projectId={project.id} />
           <PushButton projectId={project.id} />
           <button type="button" className="po-hbtn" aria-label="New conversation" aria-keyshortcuts="Control+K" title="New conversation (/new · Ctrl+K)" onClick={startFresh}>＋</button>
           <button type="button" className="po-hbtn" onClick={() => setTeam(true)} title="Edit team">Team · {project.team.length}</button>
@@ -271,6 +288,9 @@ export function Drawer({ projectId }: { projectId: string }) {
             {menu === 'open' ? <>
               <button type="button" role="menuitem" onClick={() => { setMenu(null); void setAutopilot(!project.autopilot); }}>
                 ✈ Autopilot: {project.autopilot ? 'on' : 'off'}
+              </button>
+              <button type="button" role="menuitem" onClick={() => { setMenu(null); void setDirect(!project.direct); }}>
+                ✎ Work in my folder: {project.direct ? 'on' : 'off'}
               </button>
               <button type="button" role="menuitem" disabled={!active} onClick={() => setMenu('cancel')}>⊘ Cancel running ticket…</button>
               <button type="button" role="menuitem" className="danger" onClick={() => setMenu('delete')}>🗑 Delete project…</button>
@@ -310,6 +330,9 @@ export function Drawer({ projectId }: { projectId: string }) {
         {past && <PastConversations projectId={project.id} threads={threads} openRoot={openRoot} filter={pastFilter} onFilter={setPastFilter}
           inputRef={pastBox} onOpen={id => { setChosen(id); setFresh(false); setPast(false); }} onClose={() => setPast(false)} />}
         {(!shown || ticketKind(shown) === 'ticket') && <PipelineBar team={project.team} ticket={shown} />}
+        {shown && isActive(shown) && ticketKind(shown) === 'ticket'
+          ? <EtaBar ticket={shown} />
+          : elsewhere && <EtaBar ticket={elsewhere} label={elsewhere.title} onOpen={() => { setChosen(rootOf(elsewhere.id, all)); setFresh(false); }} />}
         {shown?.status === 'failed' && shown.reason && (
           <div className="po-fail-row">
             <div className="po-error">failed: {shown.reason}</div>
@@ -353,7 +376,8 @@ export function Drawer({ projectId }: { projectId: string }) {
           refocus.current = true; setFresh(false); setChosen(followUp ? openRoot ?? null : created?.id ?? null);
         }} onCommand={command}
         intercept={t => {
-          const i = pushIntent(t, project.name.split(/[^a-zA-Z0-9-]+/)) ? 'push' : runIntent(t, project.name);
+          const words = project.name.split(/[^a-zA-Z0-9-]+/);
+          const i = pullIntent(t, words) ? 'pull' : pushIntent(t, words) ? 'push' : runIntent(t, project.name);
           return i ? command(i, '').then(out => out ?? '') : null;
         }} />
       {team && <TeamDialog project={project} onClose={() => setTeam(false)} />}

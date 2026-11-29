@@ -2,7 +2,7 @@ import { MODEL_CHOICES, type ModelChoice } from '@office/shared';
 
 /** Console slash commands (run locally, never sent to the agents). */
 export type CommandName = 'resume' | 'model' | 'new' | 'clear' | 'chat' | 'change' | 'auto' | 'cancel' | 'status' | 'team' | 'memory'
-  | 'run' | 'stop' | 'push' | 'autopilot' | 'help';
+  | 'run' | 'stop' | 'push' | 'pull' | 'autopilot' | 'direct' | 'help';
 export interface CommandDef { name: CommandName; args?: string; desc: string }
 
 export const COMMANDS: CommandDef[] = [
@@ -20,7 +20,9 @@ export const COMMANDS: CommandDef[] = [
   { name: 'run', args: '[script]', desc: 'Run the dev server (npm run dev / start) and show its log' },
   { name: 'stop', desc: 'Stop the dev server' },
   { name: 'push', desc: 'Push the checked-out branch to GitHub (git push)' },
+  { name: 'pull', desc: 'Pull the latest of the checked-out branch from GitHub (git pull)' },
   { name: 'autopilot', args: '[on|off]', desc: 'Run tickets without asking: plans, installs and merges are approved for you' },
+  { name: 'direct', args: '[on|off]', desc: 'Work in my folder: the team edits your project directly (▶ Run shows it live), no approvals, one commit per ticket' },
   { name: 'help', desc: 'List the commands' },
 ];
 
