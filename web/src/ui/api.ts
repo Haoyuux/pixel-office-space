@@ -39,6 +39,8 @@ export const paths = {
   devServerStart: (projectId: string) => `/api/projects/${enc(projectId)}/devserver/start`,
   devServerStop: (projectId: string) => `/api/projects/${enc(projectId)}/devserver/stop`,
   push: (projectId: string) => `/api/projects/${enc(projectId)}/push`,
+  pull: (projectId: string) => `/api/projects/${enc(projectId)}/pull`,
+  eta: (ticketId: string) => `/api/tickets/${enc(ticketId)}/eta`,
   memory: (projectId: string) => `/api/projects/${enc(projectId)}/memory`,
   memoryEntry: (projectId: string, entryId: string) => `/api/projects/${enc(projectId)}/memory/${enc(entryId)}`,
 };

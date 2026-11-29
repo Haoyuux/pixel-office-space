@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { DiffFile, RepoDetection, RepoRef } from '@office/shared';
@@ -171,9 +172,86 @@ export async function diff(repo: string, base: string, branch: string): Promise<
   return out;
 }
 
-export type MergeResult = { merged: true } | { merged: false; reason: string; instructions: string };
+export type MergeResult = { merged: true; saved?: string[] } | { merged: false; reason: string; instructions: string; saved?: string[] };
 
-export async function mergeIntoBase(repo: string, branch: string, base: string): Promise<MergeResult> {
+/**
+ * Commit the owner's changes to tracked files as they are ("Save local changes before merge"), so an approved merge
+ * is never blocked by them. Untracked files are left alone (they could be anything); git merges around them unless
+ * the branch adds the same path. Returns the files committed ([] = nothing to save).
+ */
+export async function saveLocalChanges(repo: string, message: string): Promise<string[]> {
+  const files = (await run(repo, ['diff', 'HEAD', '--name-only'])).stdout.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+  if (!files.length) return [];
+  await must(repo, ['add', '-u']);
+  await must(repo, ['commit', '--no-verify', '-m', message]);
+  return files;
+}
+
+// ---- Work in my folder (in place): the ticket edits the owner's folder; these read and commit what changed ----
+
+/** Untracked, not ignored files (repo-relative), Pixel Office's own folders left out. */
+export async function untrackedFiles(repo: string): Promise<string[]> {
+  const r = await run(repo, ['ls-files', '--others', '--exclude-standard', '-z']);
+  return r.stdout.split('\0').filter(f => f && !OFFICE_PATHS.some(p => f.startsWith(p)));
+}
+
+const BINARY_PROBE = 8000;
+/** A "new file" patch for an untracked file (what `git diff` would show once it is added). */
+function newFilePatch(repo: string, file: string): string {
+  let body: Buffer;
+  try { body = fs.readFileSync(path.join(repo, file)); } catch { return ''; }
+  const head = `diff --git a/${file} b/${file}\nnew file mode 100644\n`;
+  if (body.subarray(0, BINARY_PROBE).includes(0)) return `${head}Binary files /dev/null and b/${file} differ\n`;
+  const lines = body.toString('utf8').split(/\r?\n/);
+  if (lines[lines.length - 1] === '') lines.pop();
+  return `${head}--- /dev/null\n+++ b/${file}\n@@ -0,0 +1,${lines.length} @@\n${lines.map(l => `+${l}`).join('\n')}\n`;
+}
+
+/**
+ * What a ticket changed in the owner's folder since `baseHead`: tracked files (commits since then + uncommitted edits)
+ * and new untracked files, except the ones that were already untracked when it started (`skip`).
+ */
+export async function workingDiff(repo: string, baseHead: string, skip: string[] = []): Promise<DiffFile[]> {
+  const names = (await must(repo, ['diff', '--name-only', '-z', baseHead])).split('\0').filter(Boolean)
+    .filter(f => !OFFICE_PATHS.some(p => f.startsWith(p)));
+  const out: DiffFile[] = [];
+  for (const f of names) {
+    const r = await run(repo, ['diff', baseHead, '--', f]);
+    if (r.code !== 0) throw new Error(`git diff failed: ${r.stderr.trim()}`);
+    out.push({ path: f, patch: r.stdout });
+  }
+  const pre = new Set(skip);
+  for (const f of await untrackedFiles(repo)) if (!pre.has(f)) out.push({ path: f, patch: newFilePatch(repo, f) });
+  return out;
+}
+
+/** A fingerprint of the folder's uncommitted state: changes whenever a file is edited, added or removed. */
+export async function workingSignature(repo: string): Promise<string> {
+  const tracked = (await run(repo, ['diff', 'HEAD'])).stdout;
+  const parts = [tracked];
+  for (const f of await untrackedFiles(repo)) {
+    try { const s = fs.statSync(path.join(repo, f)); parts.push(`${f}:${s.size}:${s.mtimeMs}`); } catch { parts.push(f); }
+  }
+  return createHash('sha1').update(parts.join('\n')).digest('hex');
+}
+
+/**
+ * Commit a finished in-place ticket: every tracked change plus the new untracked files, except files that were
+ * already untracked when it started (`skip`) and Pixel Office's own folders. Returns the commit sha, or null when
+ * there was nothing to commit.
+ */
+export async function commitWorking(repo: string, message: string, skip: string[] = []): Promise<string | null> {
+  await must(repo, ['add', '-u']);
+  const pre = new Set(skip);
+  const fresh = (await untrackedFiles(repo)).filter(f => !pre.has(f));
+  for (let i = 0; i < fresh.length; i += 100) await must(repo, ['add', '--', ...fresh.slice(i, i + 100)]);
+  if ((await run(repo, ['diff', '--cached', '--quiet'])).code === 0) return null;
+  await must(repo, ['commit', '--no-verify', '-m', message]);
+  return must(repo, ['rev-parse', 'HEAD']);
+}
+
+/** saveChanges: commit the owner's uncommitted tracked changes first instead of refusing (the office's final merge). */
+export async function mergeIntoBase(repo: string, branch: string, base: string, opts: { saveChanges?: boolean } = {}): Promise<MergeResult> {
   const manual = `cd "${repo}"\ngit checkout ${base}\ngit merge --no-ff ${branch}`;
   const info = await baseInfo(repo);
   if (base === 'HEAD' || info.branch === 'HEAD') {
@@ -193,7 +271,19 @@ export async function mergeIntoBase(repo: string, branch: string, base: string):
       instructions: manual,
     };
   }
-  if (!info.clean) {
+  let saved: string[] | undefined;
+  if (!info.clean && opts.saveChanges) {
+    try {
+      saved = await saveLocalChanges(repo, `Save local changes before merging ${branch} (Pixel Office)`);
+    } catch (e) {
+      return { merged: false, reason: `Could not commit your uncommitted changes first: ${(e as Error).message}`,
+        instructions: `cd "${repo}"
+# commit or stash your changes, then:
+git checkout ${base}
+git merge --no-ff ${branch}` };
+    }
+    if (saved.length) info.head = (await run(repo, ['rev-parse', 'HEAD'])).stdout.trim();
+  } else if (!info.clean) {
     return {
       merged: false,
       reason: 'Your project folder has uncommitted changes, so Pixel Office did not merge.',
@@ -201,7 +291,7 @@ export async function mergeIntoBase(repo: string, branch: string, base: string):
     };
   }
   const r = await run(repo, ['merge', '--no-ff', '--no-verify', '-m', `Merge ${branch} (Pixel Office)`, branch]);
-  if (r.code === 0) return { merged: true };
+  if (r.code === 0) return { merged: true, ...(saved?.length ? { saved } : {}) };
   const detail = (r.stderr || r.stdout).trim();
   const inMerge = (await run(repo, ['rev-parse', '-q', '--verify', 'MERGE_HEAD'])).code === 0;
   const unmerged = (await run(repo, ['diff', '--name-only', '--diff-filter=U'])).stdout.trim() !== '';
@@ -223,6 +313,29 @@ export async function mergeIntoBase(repo: string, branch: string, base: string):
       : `The merge failed: ${detail}`,
     instructions: conflict ? `${manual}\n# resolve the conflicts, then git commit` : manual,
   };
+}
+
+/**
+ * A pull-conflict ticket: start merging `ref` into the worktree's branch without committing, so the conflicted files
+ * hold git's markers for the team to resolve; the office's next commit concludes the merge. Idempotent: nothing
+ * happens when the branch already contains `ref` or a merge is already in progress there.
+ */
+export async function startMerge(wt: string, ref: string): Promise<{ started: boolean; conflicts: string[] }> {
+  const conflicts = async () => (await run(wt, ['diff', '--name-only', '--diff-filter=U'])).stdout.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+  if ((await run(wt, ['rev-parse', '-q', '--verify', 'MERGE_HEAD'])).code === 0) return { started: false, conflicts: await conflicts() };
+  if ((await run(wt, ['merge-base', '--is-ancestor', ref, 'HEAD'])).code === 0) return { started: false, conflicts: [] };
+  const r = await run(wt, ['merge', '--no-ff', '--no-commit', '--no-verify', ref]);
+  const merging = (await run(wt, ['rev-parse', '-q', '--verify', 'MERGE_HEAD'])).code === 0;
+  if (!merging && r.code !== 0) throw new Error(`git merge ${ref} failed: ${(r.stderr || r.stdout).trim()}`);
+  return { started: merging, conflicts: await conflicts() };
+}
+
+const MARKER = /^(?:<{7}|>{7})(?: |\r?$)|^={7}\r?$/m;
+/** The files (worktree-relative) that still contain git conflict markers. */
+export async function conflictMarkers(wt: string, files: string[]): Promise<string[]> {
+  return files.filter(f => {
+    try { return MARKER.test(fs.readFileSync(path.join(wt, f), 'utf8')); } catch { return false; }
+  });
 }
 
 /** Re-attach an existing branch at wtPath (follow-ups / Resume after the worktree was removed). */
@@ -282,4 +395,91 @@ export async function pushBranch(repo: string, timeoutMs = PUSH_TIMEOUT_MS): Pro
   // --porcelain ref lines are "<flag>\t<from>:<to>\t<summary>"; '=' means already up to date
   const refs = r.stdout.split(/\r?\n/).filter(l => /^[ +\-*!=]\t/.test(l));
   return { ok: true, branch, remote, output, upToDate: refs.length > 0 && refs.every(l => l.startsWith('=')) };
+}
+
+export type PullResult =
+  | { ok: true; branch: string; remote: string; upToDate: boolean; commits: number; fastForward: boolean; output: string; saved?: string[] }
+  | { ok: false; branch?: string; remote?: string; error: string; conflicts?: string[]; ref?: string;
+      /** The folder has uncommitted changes (these files): pull again with commitFirst to save them as a commit first. */
+      dirty?: string[]; saved?: string[] };
+
+/** The owner's uncommitted files, Pixel Office's own untracked files left out (repo-relative). */
+async function dirtyFiles(repo: string): Promise<string[]> {
+  const st = (await run(repo, ['status', '--porcelain', '-z', '--untracked-files=all'])).stdout;
+  const out: string[] = [];
+  const parts = st.split('\0').filter(Boolean);
+  for (let i = 0; i < parts.length; i++) {
+    const e = parts[i];
+    if (e.startsWith('R') || e.startsWith('C')) i++; // a rename/copy entry is followed by its source path
+    if (!isOfficeUntracked(e)) out.push(e.slice(3));
+  }
+  return out;
+}
+
+const PULL_TIMEOUT_MS = 120_000;
+
+/**
+ * ⬇ Pull: fetch the remote and merge its copy of the checked-out branch (its upstream, else `<origin>/<branch>`).
+ * Fast-forwards when it can, otherwise makes a merge commit. Refuses on a dirty tree; never rebases, resets or forces.
+ * A conflict aborts the merge, so the branch is left exactly as it was, and the conflicted files are reported.
+ */
+export async function pullBranch(repo: string, timeoutMs = PULL_TIMEOUT_MS, opts: { commitFirst?: boolean } = {}): Promise<PullResult> {
+  if (!await isRepo(repo)) return { ok: false, error: 'This folder is not a git repository.' };
+  const branch = (await run(repo, ['rev-parse', '--abbrev-ref', 'HEAD'])).stdout.trim();
+  if (!branch || branch === 'HEAD') return { ok: false, error: 'The repository is not on a branch (detached HEAD), so there is nothing to pull into.' };
+  if ((await run(repo, ['rev-parse', '-q', '--verify', 'MERGE_HEAD'])).code === 0) {
+    return { ok: false, branch, error: 'A merge is already in progress in this folder. Finish it (git commit) or cancel it (git merge --abort) first.' };
+  }
+  const up = await run(repo, ['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}']);
+  const upstream = up.code === 0 ? up.stdout.trim() : '';
+  const remotes = (await run(repo, ['remote'])).stdout.split(/\r?\n/).map(r => r.trim()).filter(Boolean);
+  const remote = upstream ? upstream.slice(0, upstream.indexOf('/')) : remotes.includes('origin') ? 'origin' : remotes.length === 1 ? remotes[0] : '';
+  if (!remote) {
+    return { ok: false, branch, error: remotes.length
+      ? `This repository has several remotes (${remotes.join(', ')}) and the branch "${branch}" tracks none of them.`
+      : 'This repository has no remote, so there is nothing to pull from.' };
+  }
+  const dirty = (await baseInfo(repo)).clean ? [] : await dirtyFiles(repo);
+  if (dirty.length && !opts.commitFirst) {
+    return { ok: false, branch, remote, dirty, error: `Your project folder has uncommitted changes (${dirty.slice(0, 5).join(', ')}${dirty.length > 5 ? `, +${dirty.length - 5} more` : ''}).` };
+  }
+  const started = Date.now();
+  const f = await run(repo, ['fetch', remote], timeoutMs);
+  if (f.code !== 0) {
+    const timedOut = Date.now() - started >= timeoutMs - 250;
+    return { ok: false, branch, remote, error: timedOut
+      ? `git fetch did not finish within ${Math.round(timeoutMs / 1000)}s (it may be waiting for a login). Run it once in a terminal to sign in: git fetch ${remote}`
+      : `${f.stdout}${f.stderr}`.trim() || 'git fetch failed.' };
+  }
+  const ref = upstream || `${remote}/${branch}`;
+  if ((await run(repo, ['rev-parse', '-q', '--verify', `refs/remotes/${ref}`])).code !== 0) {
+    return { ok: false, branch, remote, error: `There is no branch "${branch}" on ${remote} yet. Push it first (⬆ Push).` };
+  }
+  const count = async (range: string) => Number((await run(repo, ['rev-list', '--count', range])).stdout.trim()) || 0;
+  const behind = await count(`HEAD..${ref}`);
+  if (!behind) return { ok: true, branch, remote, upToDate: true, commits: 0, fastForward: false, output: '' };
+  // commitFirst: only now (there is something to pull) save the owner's changes as a commit, so the merge can run
+  let saved: string[] | undefined;
+  if (dirty.length) {
+    const add = await run(repo, ['add', '-A', '--', '.', ...OFFICE_PATHS.map(p => `:(exclude)${p.replace(/\/$/, '')}`)]);
+    const c = add.code === 0 ? await run(repo, ['commit', '--no-verify', '-m', 'Save local changes before pull (Pixel Office)']) : add;
+    if (c.code !== 0) return { ok: false, branch, remote, error: `Could not commit your changes: ${(c.stderr || c.stdout).trim()}` };
+    saved = dirty;
+  }
+  const fastForward = (await count(`${ref}..HEAD`)) === 0;
+  const head = (await run(repo, ['rev-parse', 'HEAD'])).stdout.trim();
+  const m = await run(repo, ['merge', '--no-edit', '--no-verify', ref]);
+  const output = `${m.stdout}${m.stderr}`.trim();
+  if (m.code === 0) return { ok: true, branch, remote, upToDate: false, commits: behind, fastForward, output, ...(saved ? { saved } : {}) };
+  const conflicts = (await run(repo, ['diff', '--name-only', '--diff-filter=U'])).stdout.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+  if ((await run(repo, ['rev-parse', '-q', '--verify', 'MERGE_HEAD'])).code === 0) await run(repo, ['merge', '--abort']);
+  const after = (await run(repo, ['rev-parse', 'HEAD'])).stdout.trim();
+  const stillMerging = (await run(repo, ['rev-parse', '-q', '--verify', 'MERGE_HEAD'])).code === 0;
+  if (stillMerging || after !== head) {
+    return { ok: false, branch, remote, conflicts, error: `The pull failed and your repository needs attention: ${output}. ` +
+      `To go back to where you were: git merge --abort, then git reset --hard ${head}` };
+  }
+  return { ok: false, branch, remote, conflicts, ref, ...(saved ? { saved } : {}), error: conflicts.length
+    ? `${behind} new commit(s) on ${ref} conflict with yours in ${conflicts.join(', ')}. The pull was cancelled and nothing changed.`
+    : output || 'git merge failed.' };
 }

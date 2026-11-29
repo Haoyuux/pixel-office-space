@@ -10,7 +10,7 @@ const PALETTES = ['a', 'b', 'c'] as const;
 const ALL_LOOKS: Look[] = PALETTES.flatMap(palette => CHARACTERS.map(character => ({ character, palette })));
 
 export interface ProjectInput { name: string; folder: string; accent: Accent; team: RoleId[]; agentsMode?: AgentsMode }
-export interface ProjectPatch { name?: string; accent?: Accent; team?: RoleId[]; agentsMode?: AgentsMode; model?: ModelChoice; autopilot?: boolean }
+export interface ProjectPatch { name?: string; accent?: Accent; team?: RoleId[]; agentsMode?: AgentsMode; model?: ModelChoice; autopilot?: boolean; direct?: boolean }
 export const AGENTS_MODES: AgentsMode[] = ['claude', 'simulated'];
 const checkMode = (m: unknown): AgentsMode => {
   if (!AGENTS_MODES.includes(m as AgentsMode)) throw new ValidationError(`Unknown agents mode: ${String(m)}`);
@@ -91,6 +91,10 @@ export class ProjectStore {
     if (patch.autopilot !== undefined) {
       if (typeof patch.autopilot !== 'boolean') throw new ValidationError('autopilot must be true or false');
       next.autopilot = patch.autopilot;
+    }
+    if (patch.direct !== undefined) {
+      if (typeof patch.direct !== 'boolean') throw new ValidationError('direct must be true or false');
+      next.direct = patch.direct;
     }
     beforeSave?.(next);
     Object.assign(p, next);

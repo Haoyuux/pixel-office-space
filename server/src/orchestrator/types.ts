@@ -1,4 +1,4 @@
-import type { Attachment, GateDecision, GateKind, Project, RoleId, ServerEvent, Ticket, TicketMode } from '@office/shared';
+import type { Attachment, PullMerge, GateDecision, GateKind, Project, RoleId, ServerEvent, Ticket, TicketMode } from '@office/shared';
 
 export { ConflictError, ValidationError } from '../errors';
 
@@ -9,7 +9,7 @@ export const realScheduler: Scheduler = {
 };
 
 /** mode: how the PM treats the request (missing = 'ticket', the pre-mode behaviour; the API defaults to 'auto'). */
-export interface StartOptions { parentTicketId?: string; mode?: TicketMode; attachments?: Attachment[] }
+export interface StartOptions { parentTicketId?: string; mode?: TicketMode; attachments?: Attachment[]; pull?: PullMerge[] }
 
 /** Stop: 'stopped' = the running answer/plan run was aborted and the ticket ended done; 'cancelled' = cancelled. */
 export type StopOutcome = 'stopped' | 'cancelled';
@@ -30,6 +30,8 @@ export interface Orchestrator {
   find(ticketId: string): Ticket | undefined;
   onEvent(cb: (e: ServerEvent) => void): void;
   busyRoles(projectId: string): RoleId[];
+  /** A ticket of this project is merging into the owner's branch right now (⬇ Pull waits for it). */
+  merging?(projectId: string): boolean;
   /** Server stop: abort live runs and wait briefly for their processes to end. */
   shutdown?(): Promise<void>;
 }
