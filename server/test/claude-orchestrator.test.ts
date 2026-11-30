@@ -971,6 +971,23 @@ describe('ClaudeOrchestrator: ask vs ticket', () => {
     expectAnswered(o, t.id, '- Save\n- Cancel');
   });
 
+  it('a "branch" in the PM reply: the office creates it and switches the owner folder to it', async () => {
+    const o = make();
+    runner.script = c => c.o.role === 'pm' ? { result: fence({ ...ANSWER, branch: 'table-tales-motion' }) } : undefined;
+    const t = await ask(o, 'auto', 'can you create a branch table-tales-motion?');
+    expect(execFileSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: repo, encoding: 'utf8' }).trim()).toBe('table-tales-motion');
+    expect(pmText()).toContain('created branch `table-tales-motion`');
+    expect(o.find(t.id)!.status).toBe('done');
+  });
+
+  it('a "branch" with a plan: the switch happens before the plan gate, so the work merges into it', async () => {
+    const o = make();
+    runner.script = c => c.o.role === 'pm' ? { result: fence({ kind: 'plan', ...PLAN, branch: 'feature/link' }) } : undefined;
+    const t = await ask(o, 'auto', 'On a new branch, add a forgot password link');
+    expect(o.find(t.id)!.openGate).toBe('plan');
+    expect(execFileSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: repo, encoding: 'utf8' }).trim()).toBe('feature/link');
+  });
+
   it('auto: a plan reply still goes to the plan gate', async () => {
     const o = make();
     runner.script = c => c.o.role === 'pm' ? { result: fence({ kind: 'plan', ...PLAN }) } : undefined;

@@ -19,7 +19,7 @@ import { PastConversations, threadTitle, visibleThreads } from './PastConversati
 import { loadHistory } from '../state/socket';
 import { MemoryPanel } from './MemoryPanel';
 import { DevServerPanel, RunButton, isLive, runIntent, startDevServer, stopDevServer } from './DevServer';
-import { PullButton, PushButton, pullIntent, pullProject, pushIntent, pushProject } from './Push';
+import { PullButton, PushButton, branchProject, pullIntent, pullProject, pushIntent, pushProject } from './Push';
 
 export const DRAWER_WIDTH = 560;
 /** Full-screen chat: most of the window, a strip of the office stays visible on the left. */
@@ -216,6 +216,9 @@ export function Drawer({ projectId }: { projectId: string }) {
       }
       case 'push': return (await pushProject(project.id)).text;
       case 'pull': return (await pullProject(project.id)).text;
+      case 'branch':
+        if (!arg) return 'Use /branch <name>, e.g. /branch feature/new-menu';
+        return (await branchProject(project.id, arg)).text;
       case 'model': {
         const m = arg.toLowerCase();
         if (!isModel(m)) return `Unknown model — pick ${Object.keys(MODEL_DESC).join(', ')}`;
