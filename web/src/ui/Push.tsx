@@ -23,6 +23,23 @@ export async function pushProject(projectId: string): Promise<{ ok: boolean; tex
   return { ok: !!r.data?.ok, text: pushSummary(results, results.length > 1) || 'Nothing to push' };
 }
 
+export interface BranchRepoResult { repo: string; ok: boolean; branch?: string; previous?: string; created?: boolean; error?: string }
+
+/** /branch: asks the office server to create/switch to the branch in the project's repo(s); resolves to a summary text. */
+export async function branchProject(projectId: string, name: string): Promise<{ ok: boolean; text: string }> {
+  const r = await api<{ ok: boolean; results: BranchRepoResult[] }>('POST', paths.branch(projectId), { name });
+  if (!r.ok) return { ok: false, text: r.error };
+  const results = r.data?.results ?? [];
+  const multi = results.length > 1;
+  const text = results.map(x => {
+    const who = multi ? `${x.repo}: ` : '';
+    if (!x.ok) return `${who}could not switch to ${name} — ${x.error ?? 'unknown error'}`;
+    if (x.previous === x.branch) return `${who}already on ${x.branch}`;
+    return `${who}${x.created ? `created ${x.branch} from ${x.previous} and switched to it` : `switched to ${x.branch} (was ${x.previous})`}`;
+  }).join('\n');
+  return { ok: !!r.data?.ok, text: text || 'Nothing to switch' };
+}
+
 const PUSH_VERB = /^(?:push|publish|upload|sync)$/;
 const PUSH_FILLER = new Set(['it', 'this', 'that', 'my', 'the', 'our', 'changes', 'change', 'code', 'work', 'commits', 'commit',
   'branch', 'project', 'repo', 'repository', 'to', 'on', 'into', 'github', 'git', 'remote', 'origin', 'now', 'please', 'pls', 'up', 'all',

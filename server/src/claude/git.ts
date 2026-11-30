@@ -358,6 +358,31 @@ export async function removeWorktree(repo: string, wtPath: string): Promise<void
   await run(repo, ['worktree', 'prune']);
 }
 
+export type BranchResult =
+  | { ok: true; branch: string; previous: string; created: boolean }
+  | { ok: false; branch?: string; previous?: string; error: string };
+
+/**
+ * Create a branch from the checked-out commit and switch to it (git switch -c), or switch to it when it already exists.
+ * Uncommitted changes come along (git refuses on its own when a switch would overwrite them). Never resets or forces.
+ */
+export async function switchBranch(repo: string, name: string): Promise<BranchResult> {
+  const branch = name.trim();
+  if (!await isRepo(repo)) return { ok: false, branch, error: 'This folder is not a git repository.' };
+  const previous = (await run(repo, ['rev-parse', '--abbrev-ref', 'HEAD'])).stdout.trim();
+  if (!branch || branch.startsWith('-') || (await run(repo, ['check-ref-format', '--branch', branch])).code !== 0) {
+    return { ok: false, branch, previous, error: `"${branch}" is not a valid branch name.` };
+  }
+  if ((await run(repo, ['rev-parse', '-q', '--verify', 'MERGE_HEAD'])).code === 0) {
+    return { ok: false, branch, previous, error: 'A merge is in progress in this folder. Finish it (git commit) or cancel it (git merge --abort) first.' };
+  }
+  if (previous === branch) return { ok: true, branch, previous, created: false };
+  const exists = await branchExists(repo, branch);
+  const r = await run(repo, exists ? ['switch', branch] : ['switch', '-c', branch]);
+  if (r.code !== 0) return { ok: false, branch, previous, error: (r.stderr || r.stdout).trim() || 'git switch failed.' };
+  return { ok: true, branch, previous, created: !exists };
+}
+
 export type PushResult =
   | { ok: true; branch: string; remote: string; output: string; upToDate: boolean }
   | { ok: false; branch?: string; remote?: string; error: string };

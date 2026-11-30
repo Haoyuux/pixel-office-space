@@ -31,7 +31,7 @@ export type GitApi = Pick<typeof realGit,
   'isRepo' | 'hasCommit' | 'baseInfo' | 'createWorktree' | 'commitAll' | 'diff' | 'mergeIntoBase' | 'removeWorktree' | 'slug'
   | 'attachWorktree' | 'branchExists' | 'excludePath' | 'detectRepos'>
   & Partial<Pick<typeof realGit, 'startMerge' | 'conflictMarkers' | 'saveLocalChanges' | 'untrackedFiles' | 'workingDiff'
-    | 'workingSignature' | 'commitWorking'>>;
+    | 'workingSignature' | 'commitWorking' | 'switchBranch'>>;
 
 export interface ClaudeOrchestratorOptions {
   log: TicketLog;
@@ -492,6 +492,7 @@ export class ClaudeOrchestrator implements Orchestrator {
     const prose = mode === 'ticket' ? undefined : (text: string): PmReply => ({ kind: 'answer', answer: text.trim() });
     const reply = await this.structured(run, 'pm', 'plan', folder, prompt, resume, pmValidator(run.project.team, mode), what, fresh, prose);
     if (reply.memory?.length) run.lessons = [...(run.lessons ?? []), ...reply.memory];
+    if (reply.branch) await this.switchBranch(run, reply.branch);
     if (reply.kind === 'answer') return this.answer(run, reply.answer);
     const { projectMap, ...clean } = reply.plan;
     run.plan = clean;
@@ -501,6 +502,34 @@ export class ClaudeOrchestrator implements Orchestrator {
     this.message(run, 'pm', `Plan ready: ${clean.tasks.length} tasks. ${auto ? 'Autopilot is on: starting the work.' : 'Waiting for your approval.'}`);
     this.state(run, 'pm', 'waiting');
     this.openGate(run, 'plan', clean);
+  }
+
+  /**
+   * The PM asked for a branch (the owner wanted one): create it / switch to it in each of the owner's repos before any
+   * worktree is made, so the work starts from it and merges into it. Refused while another ticket of this project
+   * holds a worktree (it would no longer find its base branch checked out). Best effort: failures are told, not fatal.
+   */
+  private async switchBranch(run: Run, name: string) {
+    if (!this.git.switchBranch) return;
+    const pid = run.project.id;
+    const busy = [...this.runs.values()].some(r => r !== run && r.project.id === pid && !r.ended && !!r.ws);
+    const pws = run.parent?.workspace;
+    if (busy || run.ws || (pws && !pws.merged && !pws.inPlace)) {
+      this.message(run, 'pm', `I did not switch to branch "${name}": another ticket's work is still waiting to merge into ` +
+        `the current branch. Ask again once it is done (or cancelled).`);
+      return;
+    }
+    const targets = run.repos?.length ? run.repos.map(r => ({ name: r.name, path: r.path })) : [{ name: '', path: run.project.folder }];
+    const lines: string[] = [];
+    for (const t of targets) {
+      const r = await this.git.switchBranch(t.path, name);
+      this.alive(run);
+      const who = t.name ? `${t.name}: ` : '';
+      lines.push(r.ok
+        ? `${who}${r.created ? `created branch \`${r.branch}\` from \`${r.previous}\` and switched to it` : r.previous === r.branch ? `already on \`${r.branch}\`` : `switched to \`${r.branch}\` (was \`${r.previous}\`)`}`
+        : `${who}could not switch to \`${name}\`: ${r.error}`);
+    }
+    this.message(run, 'pm', lines.join('\n'));
   }
 
   /** Ask: the PM answered. No gate, no worktree, no other roles; the ticket is done (usage is emitted by finish). */

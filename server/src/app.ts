@@ -31,7 +31,7 @@ export interface OfficeOptions {
   dataDir: string; orchestrator: Orchestrator; log: TicketLog; assetsDir?: string;
   /** `GET /api/system/claude` source (tests inject a fake; never the real CLI). */
   claudeSystem?: { status(): Promise<ClaudeStatus> };
-  git?: Pick<typeof realGit, 'isRepo' | 'hasCommit' | 'gitInit'> & Partial<Pick<typeof realGit, 'detectRepos' | 'lsFiles' | 'pushBranch' | 'pullBranch'>>;
+  git?: Pick<typeof realGit, 'isRepo' | 'hasCommit' | 'gitInit'> & Partial<Pick<typeof realGit, 'detectRepos' | 'lsFiles' | 'pushBranch' | 'pullBranch' | 'switchBranch'>>;
   /** Team memory (shared with the claude orchestrator, which reads it into prompts and adds the PM's lessons). */
   memory?: MemoryStore;
   devServers?: DevServers;
@@ -300,6 +300,23 @@ export function createOffice(opts: OfficeOptions): Office {
         for (const t of gitTargets(p)) results.push({ repo: t.name, ...(await push(t.path)) });
         res.json({ ok: results.every(r => r.ok), results });
       } finally { pushing.delete(p.id); }
+    } catch (e) { next(e); }
+  });
+
+  /** ⎇ Branch: create the named branch from the checked-out commit and switch to it (or switch to it when it exists). */
+  app.post('/api/projects/:id/branch', async (req, res, next) => {
+    try {
+      const p = mustProject(req.params.id);
+      const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+      if (!name) throw new ValidationError('A branch name is required');
+      const busy = pushing.get(p.id);
+      if (busy) throw new ConflictError(`A ${busy} is already running for this project`);
+      const t = orch.current(p.id);
+      if (t && t.mode !== 'ask') throw new ConflictError('A ticket is running on the current branch. Switch branch once it is done (or ask the PM to do it).');
+      const sw = git.switchBranch ?? realGit.switchBranch;
+      const results = [];
+      for (const g of gitTargets(p)) results.push({ repo: g.name, ...(await sw(g.path, name)) });
+      res.json({ ok: results.every(r => r.ok), results });
     } catch (e) { next(e); }
   });
 
