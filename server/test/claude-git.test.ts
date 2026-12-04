@@ -109,18 +109,56 @@ describe('git helper', () => {
     expect(git(r, 'branch', '--list', 'office/feat-abc123')).toContain('office/feat-abc123');
   });
 
-  it('merge refused when owner tree is dirty', async () => {
+  it("merge goes ahead when the owner's uncommitted changes are in files the work does not touch", async () => {
+    const r = await mkRepo();
+    fs.writeFileSync(path.join(r, 'lock.json'), '{}');
+    git(r, 'add', '.'); git(r, 'commit', '-qm', 'lock');
+    const base = (await baseInfo(r)).branch;
+    const wt = path.join(tmp(), 'wt');
+    await createWorktree(r, wt, 'office/u-131313', base);
+    fs.writeFileSync(path.join(wt, 'b.txt'), 'b');
+    await commitAll(wt, 'm');
+    fs.writeFileSync(path.join(r, 'lock.json'), '{"npm":"rewrote me"}'); // modified, unrelated
+    fs.writeFileSync(path.join(r, 'notes.txt'), 'scratch'); // untracked, unrelated
+    expect(await mergeIntoBase(r, 'office/u-131313', base)).toEqual({ merged: true });
+    expect(fs.existsSync(path.join(r, 'b.txt'))).toBe(true);
+    expect(git(r, 'log', '-1', '--format=%p')).toMatch(/ /);
+    // the owner's changes are untouched and not part of the merge commit
+    expect(fs.readFileSync(path.join(r, 'lock.json'), 'utf8')).toContain('rewrote me');
+    expect(git(r, 'diff', '--name-only')).toBe('lock.json');
+    expect(git(r, 'ls-files', '--others', '--exclude-standard')).toBe('notes.txt');
+  });
+
+  it('merge refused when the owner has staged changes', async () => {
+    const r = await mkRepo();
+    const base = (await baseInfo(r)).branch;
+    const wt = path.join(tmp(), 'wt');
+    await createWorktree(r, wt, 'office/st-141414', base);
+    fs.writeFileSync(path.join(wt, 'b.txt'), 'b');
+    await commitAll(wt, 'm');
+    fs.writeFileSync(path.join(r, 'other.txt'), 'o');
+    git(r, 'add', 'other.txt');
+    const res = await mergeIntoBase(r, 'office/st-141414', base);
+    expect(res.merged).toBe(false);
+    if (!res.merged) expect(res.reason).toMatch(/staged/i);
+    expect(fs.existsSync(path.join(r, 'b.txt'))).toBe(false);
+  });
+
+  it('merge refused when owner tree has changes to files the work changes', async () => {
     const r = await mkRepo();
     const base = (await baseInfo(r)).branch;
     const wt = path.join(tmp(), 'wt');
     await createWorktree(r, wt, 'office/x-111111', base);
     fs.writeFileSync(path.join(wt, 'b.txt'), 'b');
+    fs.writeFileSync(path.join(wt, 'a.txt'), 'theirs');
     await commitAll(wt, 'm');
-    fs.writeFileSync(path.join(r, 'dirty.txt'), 'd');
+    fs.writeFileSync(path.join(r, 'a.txt'), 'mine');
     const res = await mergeIntoBase(r, 'office/x-111111', base);
     expect(res.merged).toBe(false);
     if (!res.merged) {
-      expect(res.reason).toMatch(/uncommitted|clean/i);
+      expect(res.reason).toMatch(/uncommitted/i);
+      expect(res.reason).toContain('a.txt');
+      expect(res.reason).not.toContain('b.txt');
       expect(res.instructions).toContain('git merge --no-ff office/x-111111');
       expect(res.instructions).toContain(base);
     }

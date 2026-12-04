@@ -171,7 +171,35 @@ export async function diff(repo: string, base: string, branch: string): Promise<
   return out;
 }
 
-export type MergeResult = { merged: true } | { merged: false; reason: string; instructions: string };
+/**
+ * Why the owner's uncommitted changes stop a merge of `branch`, or null when they don't. Changes to files the branch
+ * doesn't touch (an npm-rewritten package-lock.json, say) stay as they are and the merge goes ahead; a change to a file
+ * the branch also changes would be overwritten, and anything staged would end up in the merge commit.
+ */
+export async function mergeBlockers(repo: string, branch: string): Promise<string | null> {
+  const status = await run(repo, ['status', '--porcelain', '-z', '--untracked-files=all']);
+  if (status.code !== 0) return 'Pixel Office could not read your project folder\'s git status, so it did not merge.';
+  const entries = status.stdout.split('\0');
+  const dirty = new Set<string>();
+  let staged = false;
+  for (let i = 0; i < entries.length; i++) {
+    const e = entries[i];
+    if (!e || isOfficeUntracked(e)) continue;
+    const x = e[0];
+    dirty.add(e.slice(3));
+    if (x !== ' ' && x !== '?') staged = true;
+    if (x === 'R' || x === 'C') dirty.add(entries[++i] ?? ''); // -z: a rename's source path is the next entry
+  }
+  if (staged) return 'Your project folder has staged changes (they would end up in the merge commit), so Pixel Office did not merge.';
+  const changed = await run(repo, ['diff', '--name-only', '-z', `HEAD...${branch}`]);
+  if (changed.code !== 0) return null; // e.g. the branch is gone: the merge itself reports that
+  const overlap = changed.stdout.split('\0').filter(f => f && dirty.has(f));
+  if (!overlap.length) return null;
+  const list = overlap.slice(0, 5).join(', ') + (overlap.length > 5 ? ` and ${overlap.length - 5} more` : '');
+  return `Your project folder has uncommitted changes to files this work also changes (${list}), so Pixel Office did not merge.`;
+}
+
+export type MergeResult ={ merged: true } | { merged: false; reason: string; instructions: string };
 
 export async function mergeIntoBase(repo: string, branch: string, base: string): Promise<MergeResult> {
   const manual = `cd "${repo}"\ngit checkout ${base}\ngit merge --no-ff ${branch}`;
@@ -193,10 +221,11 @@ export async function mergeIntoBase(repo: string, branch: string, base: string):
       instructions: manual,
     };
   }
-  if (!info.clean) {
+  const blocked = info.clean ? null : await mergeBlockers(repo, branch);
+  if (blocked) {
     return {
       merged: false,
-      reason: 'Your project folder has uncommitted changes, so Pixel Office did not merge.',
+      reason: blocked,
       instructions: `cd "${repo}"\n# commit or stash your changes, then:\ngit checkout ${base}\ngit merge --no-ff ${branch}`,
     };
   }

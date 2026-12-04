@@ -37,6 +37,18 @@ export const RUN_RULE = 'If the owner asks to run, start, serve or preview the p
   'If they ask to push, commit to GitHub or publish the branch, answer briefly: the ⬆ Push button in the console header (or /push) ' +
   'pushes the checked-out branch with their own git login; work from a ticket is merged first. Do not plan it as a task.';
 
+/**
+ * The conversation has finished work that is not merged yet (the merge was skipped, e.g. the folder had changes).
+ * The office merges it when the owner asks; the PM only flags the request.
+ */
+export function unmergedRule(branches: string, base: string): string {
+  return `Unmerged work: this conversation's finished work is on ${branches}, not merged into ${base} yet. ` +
+    'The office merges it, not you, and it needs no plan and no team. If the owner asks to merge it (or says go ahead, ' +
+    'merge, ship it into the branch, and so on), ANSWER briefly that the office is merging it now and add "merge": true ' +
+    'to the answer JSON; the office runs the merge right after your answer and reports the result. Never tell the owner ' +
+    'to merge it themselves, and never plan the merge as a task.';
+}
+
 /** The output section of the PM's first run for a mode: answer only (ask), plan only (ticket), or either (auto). */
 function pmOutput(mode: TicketMode, plan: Record<string, unknown>): string {
   if (mode === 'ask') return `${OUTPUT_RULE}\n${fence(ANSWER_EXAMPLE)}\n${MEMORY_RULE}\n${RUN_RULE}`;
