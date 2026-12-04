@@ -32,6 +32,7 @@ export const planValidator = (team: RoleId[]) => (v: unknown): PlanWithMap | nul
   }
   if (tasks.length === 0) return null;
   const plan: PlanWithMap = { summary: v.summary, acceptance: v.acceptance, areas: v.areas, tasks };
+  if (v.ops === true) plan.ops = true;
   if (v.projectMap !== undefined) plan.projectMap = v.projectMap;
   return plan;
 };

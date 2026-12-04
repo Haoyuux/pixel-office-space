@@ -9,6 +9,7 @@ export function PlanView({ ticket }: { ticket: Ticket | undefined }) {
     <div className="po-scroll po-plan">
       <h3># {ticket!.title}</h3>
       <p>{plan.summary}</p>
+      {plan.ops && <p className="po-dim">Job: the steps run one after another in your project folder (no branch, nothing to merge). Tracked files a build changes are put back afterwards.</p>}
       <h4>## Acceptance criteria</h4>
       <ul className="po-check">{plan.acceptance.map((a, i) => <li key={i}><span aria-hidden>[ ]</span> {a}</li>)}</ul>
       {plan.areas.length > 0 && <>

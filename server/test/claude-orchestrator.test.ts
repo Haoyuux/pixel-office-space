@@ -1092,6 +1092,108 @@ describe('ClaudeOrchestrator: ask vs ticket', () => {
   });
 });
 
+describe('ClaudeOrchestrator: jobs (build / publish / package)', () => {
+  let repo: string;
+  beforeEach(() => {
+    repo = mkRepo();
+    fs.writeFileSync(path.join(repo, '.gitignore'), 'dist/\npublish/\n');
+    fs.mkdirSync(path.join(repo, 'obj'));
+    fs.writeFileSync(path.join(repo, 'obj', 'cache.json'), '{"path":"original"}\n'); // build file the repo tracks by mistake
+    fs.writeFileSync(path.join(repo, 'notes.txt'), 'mine\n');
+    git(repo, 'add', '-A'); git(repo, 'commit', '-q', '-m', 'setup');
+  });
+  const JOB = {
+    kind: 'plan', ops: true, summary: 'Build, publish and zip a release', acceptance: ['zip exists'], areas: ['publish'],
+    tasks: [
+      { role: 'frontend', text: 'Build the frontend', files: ['dist/'] },
+      { role: 'backend', text: 'Publish the backend', files: ['publish/backend'] },
+      { role: 'techlead', text: 'Zip both into publish/release.zip', files: ['publish/release.zip'] },
+      { role: 'qa', text: 'Check the zip', files: [] },
+    ],
+  };
+  const jobScript = (extra: (c: Call) => Reply | undefined = () => undefined) => {
+    runner.script = c => {
+      if (c.o.role === 'pm' && c.kind === 'plan') return { result: fence(JOB) };
+      const x = extra(c);
+      if (x) return x;
+      if (c.kind !== 'stage') return undefined;
+      if (c.o.role === 'frontend') return { result: 'built dist/', write: { 'dist.txt': 'ignored? no: untracked\n' } };
+      if (c.o.role === 'backend') {
+        fs.mkdirSync(path.join(c.o.cwd, 'publish'), { recursive: true });
+        return { result: 'published to publish/backend', write: { 'publish/backend.dll': 'dll', 'obj/cache.json': '{"path":"temp"}\n' } };
+      }
+      if (c.o.role === 'techlead') return { result: 'zipped publish/release.zip (1 KB)', write: { 'publish/release.zip': 'zip' } };
+      return { result: 'zip checked: ok' };
+    };
+  };
+
+  it('runs the steps one after another in the owner folder with the job tools; output stays; tracked build files are put back', async () => {
+    const o = make();
+    jobScript();
+    fs.writeFileSync(path.join(repo, 'notes.txt'), 'owner edit\n'); // the owner's own change: never touched
+    const t = o.startTicket(project(repo), 'build and publish and put both in one zip', { mode: 'auto' });
+    await o.idle();
+    expect(o.find(t.id)!.plan!.ops).toBe(true);
+    expect(gates()).toEqual(['plan']);
+    o.decide(t.id, 'plan', 'approved');
+    await o.idle();
+    const steps = runner.calls.filter(c => c.o.role !== 'pm');
+    expect(steps.map(c => c.o.role)).toEqual(['frontend', 'backend', 'techlead', 'qa']);
+    // strictly sequential, all in the owner's folder, all with the job tools
+    for (let i = 1; i < steps.length; i++) expect(steps[i].started).toBeGreaterThan(steps[i - 1].ended!);
+    for (const s of steps) {
+      expect(s.o.cwd).toBe(repo);
+      expect(s.o.allowedTools).toContain('PowerShell(Compress-Archive *)');
+      expect(s.o.allowedTools).not.toContain('Bash(git checkout *)');
+      expect(s.o.prompt).toContain('JOB');
+    }
+    // later steps see the earlier reports
+    expect(steps[2].o.prompt).toContain('published to publish/backend');
+    expect(steps[3].o.prompt).toContain('zipped publish/release.zip');
+    // no worktree, branch, review rounds or final gate
+    expect(of('ticket.workspace')).toHaveLength(0);
+    expect(git(repo, 'branch', '--list', 'office/*')).toBe('');
+    expect(gates()).toEqual(['plan']);
+    expect(o.find(t.id)!.status).toBe('done');
+    // the output is where the job put it
+    expect(fs.readFileSync(path.join(repo, 'publish', 'release.zip'), 'utf8')).toBe('zip');
+    // the tracked build file is back; the owner's own edit is untouched; the stray untracked file is reported
+    expect(fs.readFileSync(path.join(repo, 'obj', 'cache.json'), 'utf8')).toBe('{"path":"original"}\n');
+    expect(fs.readFileSync(path.join(repo, 'notes.txt'), 'utf8')).toBe('owner edit\n');
+    expect(git(repo, 'diff', '--name-only')).toBe('notes.txt');
+    const text = pmText();
+    expect(text).toContain('Put back 1 tracked file');
+    expect(text).toContain(path.join(repo, 'obj/cache.json'));
+    expect(text).toContain(path.join(repo, 'dist.txt'));
+    expect(text).toContain('Job done');
+  });
+
+  it('a failing step fails the job, skips the rest, and still puts tracked files back', async () => {
+    const o = make();
+    jobScript(c => c.kind === 'stage' && c.o.role === 'techlead' ? { result: 'zip tool missing', isError: true } : undefined);
+    const t = o.startTicket(project(repo), 'release zip', { mode: 'auto' });
+    await o.idle();
+    o.decide(t.id, 'plan', 'approved');
+    await o.idle();
+    expect(o.find(t.id)!.status).toBe('failed');
+    expect(o.find(t.id)!.reason).toMatch(/zip tool missing/);
+    expect(runner.of('qa')).toHaveLength(0);
+    expect(fs.readFileSync(path.join(repo, 'obj', 'cache.json'), 'utf8')).toBe('{"path":"original"}\n');
+  });
+
+  it('the PM is told about jobs; a plan without "ops" still runs on a branch as before', async () => {
+    const o = make();
+    const t = o.startTicket(project(repo), 'Add a link', { mode: 'auto' });
+    await o.idle();
+    expect(runner.of('pm')[0].o.prompt).toContain('"ops": true');
+    expect(o.find(t.id)!.plan!.ops).toBeUndefined();
+    o.decide(t.id, 'plan', 'approved');
+    await o.idle();
+    expect(of('ticket.workspace').length).toBeGreaterThan(0);
+    expect(runner.of('frontend')[0].o.allowedTools).toEqual(ROLE_TOOLS.frontend);
+  });
+});
+
 // real git in two repos per test: slower than the single-repo cases, especially when the suites run in parallel
 describe('ClaudeOrchestrator: multi-repo projects', { timeout: 30_000 }, () => {
   let parent: string;

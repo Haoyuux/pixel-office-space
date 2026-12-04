@@ -199,7 +199,27 @@ export async function mergeBlockers(repo: string, branch: string): Promise<strin
   return `Your project folder has uncommitted changes to files this work also changes (${list}), so Pixel Office did not merge.`;
 }
 
-export type MergeResult ={ merged: true } | { merged: false; reason: string; instructions: string };
+/** The owner's uncommitted state, path → porcelain XY (Pixel Office's own untracked files left out). */
+export async function statusMap(repo: string): Promise<Map<string, string>> {
+  const r = await run(repo, ['status', '--porcelain', '-z', '--untracked-files=all']);
+  const out = new Map<string, string>();
+  if (r.code !== 0) return out;
+  const entries = r.stdout.split('\0');
+  for (let i = 0; i < entries.length; i++) {
+    const e = entries[i];
+    if (!e || isOfficeUntracked(e)) continue;
+    out.set(e.slice(3), e.slice(0, 2));
+    if (e[0] === 'R' || e[0] === 'C') i++; // -z: a rename's source path is the next entry
+  }
+  return out;
+}
+
+/** Put tracked files back as they are in HEAD (index and working tree). */
+export async function restorePaths(repo: string, paths: string[]): Promise<void> {
+  for (let i = 0; i < paths.length; i += 50) await must(repo, ['checkout', 'HEAD', '--', ...paths.slice(i, i + 50)]);
+}
+
+export type MergeResult = { merged: true } | { merged: false; reason: string; instructions: string };
 
 export async function mergeIntoBase(repo: string, branch: string, base: string): Promise<MergeResult> {
   const manual = `cd "${repo}"\ngit checkout ${base}\ngit merge --no-ff ${branch}`;

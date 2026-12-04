@@ -38,7 +38,11 @@ export interface WorkspaceRepo {
 export type Stage = 'plan' | 'design' | 'build' | 'review' | 'test' | 'docs' | 'done';
 export type TicketStatus = 'queued' | 'running' | 'waiting' | 'done' | 'failed' | 'cancelled';
 export interface PlanTask { role: RoleId; text: string; files: string[] }
-export interface Plan { summary: string; acceptance: string[]; areas: string[]; tasks: PlanTask[] }
+/**
+ * ops: a job, not a code change (build, publish, package, export...). Its tasks run one after another in the owner's
+ * project folder itself (no branch, no review/test rounds, nothing to merge); tracked files the job changed are put back.
+ */
+export interface Plan { summary: string; acceptance: string[]; areas: string[]; tasks: PlanTask[]; ops?: boolean }
 export interface DiffFile { path: string; patch: string }
 export type GateKind = 'plan' | 'final' | 'stuck' | 'install';
 export type GateDecision = 'approved' | 'changes' | 'retry' | 'accept' | 'cancel' | 'skip';
