@@ -12,7 +12,8 @@ const OUTPUT_RULE = 'End your final message with exactly one fenced ```json bloc
 const ANSWER_EXAMPLE = { kind: 'answer', answer: '## Short heading\nThe answer in markdown (lists, `code`, file paths).' };
 const DECIDE = `First decide what the request needs:
 - ANSWER it when it only asks for information (a question, a list, an explanation, a review of existing code) and no file has to change: read what you need, then reply with the answer.
-- PLAN it when files must change (code, config, tests, or writing a document into the repo).`;
+- PLAN it when files must change (code, config, tests, or writing a document into the repo).
+- PLAN it as a JOB (add "ops": true) when it asks to build, publish, package, zip, export or produce output files rather than change the source.`;
 const BOTH_RULE = 'End your final message with exactly one fenced ```json block in ONE of these two shapes, and nothing after it.';
 
 function planExample(team: RoleId[], map: string | undefined) {
@@ -29,6 +30,15 @@ function planExample(team: RoleId[], map: string | undefined) {
 export const MEMORY_RULE = 'Optionally add "memory": ["short lesson"] to that JSON (at most 3, each under 200 characters): only durable ' +
   'facts or rules about this project you learned (stack, commands, conventions, the owner\'s preferences), never details ' +
   'of this request. Leave it out when there is nothing new; never repeat what the team memory already says.';
+
+/** Jobs: build/publish/package requests run in the owner's real folder, step by step. */
+export const OPS_RULE = 'If the request is to build, publish, package, zip, export or produce output files (a release zip, ' +
+  'a report) and NOT to change the source, add "ops": true to the plan. A job runs in the owner\'s real project folder ' +
+  '(no branch, nothing to merge, no review/test rounds): its tasks run ONE AFTER ANOTHER in the order you list them, so ' +
+  'order them (e.g. build the frontend, publish the backend, then package, then a check), and say exactly where the ' +
+  'output goes (e.g. publish/<name>_<yyyyMMdd_HHmm>.zip in the project folder). Any team role can take a job step: job ' +
+  'steps can run build tools (npm, npx, dotnet, node) and make folders, copy, zip and delete temporary files. Never ' +
+  'plan source edits in a job; if source must change too, make it a normal plan instead.';
 
 /** The office starts dev servers itself (▶ Run); the PM can't run commands, so it points the owner there. */
 export const RUN_RULE = 'If the owner asks to run, start, serve or preview the project, answer briefly: the office starts it for them ' +
@@ -52,8 +62,8 @@ export function unmergedRule(branches: string, base: string): string {
 /** The output section of the PM's first run for a mode: answer only (ask), plan only (ticket), or either (auto). */
 function pmOutput(mode: TicketMode, plan: Record<string, unknown>): string {
   if (mode === 'ask') return `${OUTPUT_RULE}\n${fence(ANSWER_EXAMPLE)}\n${MEMORY_RULE}\n${RUN_RULE}`;
-  if (mode === 'ticket') return `${OUTPUT_RULE}\n${fence(plan)}\n${MEMORY_RULE}`;
-  return `${BOTH_RULE}\nAnswer:\n${fence(ANSWER_EXAMPLE)}\nPlan:\n${fence({ kind: 'plan', ...plan })}\n${MEMORY_RULE}\n${RUN_RULE}`;
+  if (mode === 'ticket') return `${OUTPUT_RULE}\n${fence(plan)}\n${OPS_RULE}\n${MEMORY_RULE}`;
+  return `${BOTH_RULE}\nAnswer:\n${fence(ANSWER_EXAMPLE)}\nPlan:\n${fence({ kind: 'plan', ...plan })}\n${OPS_RULE}\n${MEMORY_RULE}\n${RUN_RULE}`;
 }
 
 /** The project's team memory as data (added to every agent prompt); nothing when it is empty. */
@@ -98,6 +108,33 @@ Your task: ${task.text}
 Files: ${task.files.join(', ') || '(your call)'}
 ${notes.length ? `\n${block('owner-notes', notes.map(n => `- ${n}`).join('\n'))}\n` : ''}
 When done, reply with a short plain summary of what you changed.`;
+}
+
+/** One step of a job (plan.ops): the role works in the owner's real folder; earlier steps' reports come along. */
+export function opsPrompt(
+  role: RoleId, task: PlanTask, plan: Plan, folder: string, step: { n: number; of: number },
+  earlier: { role: RoleId; text: string; result: string }[], notes: string[] = [],
+): string {
+  const prev = earlier.length
+    ? `\nEarlier steps (already done):\n${block('earlier-steps', earlier.map((e, i) =>
+      `${i + 1}. [${e.role}] ${e.text}\n   Report: ${e.result.trim().slice(0, 1500) || '(none)'}`).join('\n'))}\n`
+    : '';
+  return `You are the ${roleDef(role).label}, doing step ${step.n} of ${step.of} of a JOB (not a code change). ` +
+    `You work directly in the owner's real project folder ${folder} (no branch; nothing gets merged), so what you ` +
+    'produce is what the owner gets. Run the commands your step needs (build, publish, copy, zip) and put output only ' +
+    'where the job says. Do not edit source files or settings, and never run git commit, push, checkout or reset: if ' +
+    'a build changes tracked files, leave them, the office puts them back afterwards. Delete only temporary files you ' +
+    `created yourself. ${DATA_RULE}
+
+Job: ${plan.summary}
+Acceptance:
+${plan.acceptance.map(a => `- ${a}`).join('\n')}
+${prev}
+Your step: ${task.text}
+Paths: ${task.files.join(', ') || '(your call)'}
+${notes.length ? `\n${block('owner-notes', notes.map(n => `- ${n}`).join('\n'))}\n` : ''}
+If your step cannot be done (a build fails, a tool is missing), say so plainly with the error; do not hack around it.
+When done, reply with a short plain report: what you ran, where the output is (full paths), sizes, warnings.`;
 }
 
 /** What reviewers must not block on (addendum §2): the devs can only change files in the workspace's repos. */

@@ -76,7 +76,8 @@ export function GateCard({ ticketId, item, onShow }: { ticketId: string; item: F
     : [];
   const body = gate === 'plan'
     ? <>
-        <div className="po-gate-title">Approve the plan?</div>
+        <div className="po-gate-title">{ticket?.plan?.ops ? 'Approve the job?' : 'Approve the plan?'}</div>
+        {ticket?.plan?.ops && <div className="po-dim">Runs in your project folder, step by step (no branch, nothing to merge).</div>}
         <div className="po-gate-text">{ticket?.plan?.summary ?? 'The PM wrote a plan for this ticket.'}</div>
         {ticket?.plan && <div className="po-dim">{ticket.plan.tasks.length} tasks · {ticket.plan.acceptance.length} acceptance criteria · <button type="button" className="po-link" onClick={() => onShow?.('plan')}>open Plan</button></div>}
       </>

@@ -10,6 +10,19 @@ const DOCS = [...READ, 'Edit', 'Write'];
 const PM = [...READ, ...both(['git status *', 'git log *', 'git diff *', 'git branch *',
   'git -C * status *', 'git -C * log *', 'git -C * diff *', 'git -C * branch *'])];
 
+/**
+ * A job (plan.ops) runs in the owner's real folder: build/publish tools plus making folders, copying and zipping the
+ * output. Still no git that changes anything (status/diff/log only); the office puts back tracked files a build touched.
+ */
+export const OPS_TOOLS = [...READ, 'Edit', 'Write',
+  ...both(['npm *', 'npx *', 'node *', 'pnpm *', 'yarn *', 'dotnet *', 'cd *', 'git status *', 'git diff *', 'git log *',
+    'git -C * status *', 'git -C * diff *', 'git -C * log *']),
+  ...['Bash(ls *)', 'Bash(mkdir *)', 'Bash(cp *)', 'Bash(mv *)', 'Bash(rm *)', 'Bash(zip *)', 'Bash(unzip *)', 'Bash(tar *)',
+    'Bash(du *)', 'Bash(find *)', 'Bash(date *)'],
+  ...['Get-ChildItem', 'Get-Item', 'Test-Path', 'New-Item', 'Copy-Item', 'Move-Item', 'Remove-Item', 'Rename-Item',
+    'Compress-Archive', 'Expand-Archive', 'Get-Date', 'Get-FileHash', 'Measure-Object', 'Select-Object', 'Get-Content',
+    'Set-Location', 'Resolve-Path', 'Join-Path', 'Split-Path', 'Write-Output'].map(c => `PowerShell(${c} *)`)];
+
 /** Passed to the CLI as --allowedTools (Bash and PowerShell forms both). */
 export const ROLE_TOOLS: Record<RoleId, string[]> = {
   pm: PM, techlead: REVIEW, security: REVIEW,

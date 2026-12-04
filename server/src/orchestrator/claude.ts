@@ -12,11 +12,11 @@ import { killLiveSync, type Effort, type RunOptions, type RunResult, type Runner
 import * as realGit from '../claude/git';
 import { newTranslateContext, openStreams, translate, type TranslateContext } from '../claude/translate';
 import { attachmentsDir, attachmentsNote } from '../attachments';
-import { MAX_TURNS, ROLE_TOOLS } from '../claude/roles';
+import { MAX_TURNS, OPS_TOOLS, ROLE_TOOLS } from '../claude/roles';
 import {
   bouncePrompt, CONTINUE, deliverNotesPrompt, diffSummary, fixJsonPrompt, followUpPrompt, planPrompt, previousContext,
   projectDocsRule, repoContext, reviewPrompt, SHARED_MODULES_RULE, stagePrompt, teamMemoryBlock, testPrompt, withOwnerNotes,
-  unmergedRule,
+  unmergedRule, opsPrompt,
 } from '../claude/prompts';
 import type { MemoryStore } from '../memory';
 import { Installer, needsApproval, parseInstallRequests } from '../installer';
@@ -29,7 +29,8 @@ export { ConflictError };
 export interface Runner { run(o: RunOptions): Promise<RunResult> }
 export type GitApi = Pick<typeof realGit,
   'isRepo' | 'hasCommit' | 'baseInfo' | 'createWorktree' | 'commitAll' | 'diff' | 'mergeIntoBase' | 'removeWorktree' | 'slug'
-  | 'attachWorktree' | 'branchExists' | 'excludePath' | 'detectRepos'> & Partial<Pick<typeof realGit, 'mergeBlockers'>>;
+  | 'attachWorktree' | 'branchExists' | 'excludePath' | 'detectRepos'>
+  & Partial<Pick<typeof realGit, 'mergeBlockers' | 'statusMap' | 'restorePaths'>>;
 
 export interface ClaudeOrchestratorOptions {
   log: TicketLog;
@@ -257,6 +258,7 @@ export class ClaudeOrchestrator implements Orchestrator {
       this.summonTeam(run);
       // PM notes held for a re-plan: the plan was approved instead, so resume the PM with them now
       if (run.notes.pm?.length) this.bg(run, () => this.deliverNotes(run, 'pm'));
+      if (run.plan?.ops) return this.bg(run, () => this.runJob(run));
       return this.bg(run, async () => { await this.prepareWorktree(run); await this.next(run, null); });
     }
     if (gate === 'final') {
@@ -434,6 +436,7 @@ export class ClaudeOrchestrator implements Orchestrator {
       return this.runPlan(run);
     }
     this.summonTeam(run);
+    if (run.plan.ops) return this.runJob(run);
     await this.prepareWorktree(run);
     if (run.ws) {
       // refresh the fallback context with what the branch already holds (best effort)
@@ -784,6 +787,7 @@ ${rule}`;
   private tasked(run: Run): Set<RoleId> {
     const team = run.project.team;
     const set = new Set((run.plan?.tasks ?? []).map(t => t.role).filter(r => team.includes(r)));
+    if (run.plan?.ops) return set;
     if ([...STAGE_ROLES.design, ...STAGE_ROLES.build].some(r => set.has(r))) {
       for (const r of [...STAGE_ROLES.review, ...STAGE_ROLES.test]) if (team.includes(r)) set.add(r);
     }
@@ -931,6 +935,62 @@ ${rule}`;
     for (const r of roles) this.state(run, r, 'waiting');
     if (run.pendingInstalls.length) return this.openInstallGate(run, stage);
     return this.next(run, stage);
+  }
+
+  /**
+   * A job (plan.ops): each task runs in order, in the owner's project folder, by its role; every step gets the earlier
+   * steps' reports. No worktree, review rounds or merge. Afterwards tracked files the job changed (and that were clean
+   * before) are put back, e.g. build files a repo tracks by mistake.
+   */
+  private async runJob(run: Run) {
+    this.alive(run);
+    const folder = run.project.folder;
+    const plan = run.plan!;
+    const repos = run.repos?.length ? run.repos.map(r => r.path) : [folder];
+    const before = new Map<string, Map<string, string>>();
+    for (const r of repos) before.set(r, await this.git.statusMap?.(r) ?? new Map());
+    this.alive(run);
+    const tasks = plan.tasks.filter(t => run.project.team.includes(t.role));
+    this.emit(run, { type: 'ticket.stage', stage: 'build', roles: [...new Set(tasks.map(t => t.role))] });
+    this.message(run, 'pm', `Running the job in ${folder}: ${tasks.length} step(s), one after another. No branch, nothing to merge.`);
+    const earlier: { role: RoleId; text: string; result: string }[] = [];
+    try {
+      for (const [i, t] of tasks.entries()) {
+        this.state(run, t.role, 'coding');
+        this.log(run, t.role, `[${t.role}] job step ${i + 1}/${tasks.length}`);
+        const prompt = this.ctx(run, opsPrompt(t.role, t, plan, folder, { n: i + 1, of: tasks.length }, earlier, this.takeNotes(run, t.role)), t.role);
+        const res = await this.exec(run, t.role, 'build', folder, prompt, run.sessions[t.role]);
+        this.alive(run);
+        earlier.push({ role: t.role, text: t.text, result: res.result });
+        this.state(run, t.role, 'waiting');
+      }
+    } finally {
+      await this.putBack(run, repos, before).catch(() => undefined);
+    }
+    this.alive(run);
+    this.message(run, 'pm', 'Job done. The reports above say where the output is.');
+    this.finish(run, 'done');
+  }
+
+  /** After a job: restore tracked files it changed that were clean before; list new untracked files it left. */
+  private async putBack(run: Run, repos: string[], before: Map<string, Map<string, string>>) {
+    if (!this.git.statusMap || !this.git.restorePaths) return;
+    const restored: string[] = [], left: string[] = [];
+    for (const repo of repos) {
+      const was = before.get(repo) ?? new Map();
+      const now = await this.git.statusMap(repo);
+      const changed = [...now].filter(([f]) => !was.has(f));
+      const tracked = changed.filter(([, xy]) => xy !== '??').map(([f]) => f);
+      if (tracked.length) {
+        await this.git.restorePaths(repo, tracked);
+        restored.push(...tracked.map(f => path.join(repo, f)));
+      }
+      left.push(...changed.filter(([, xy]) => xy === '??').map(([f]) => path.join(repo, f)));
+    }
+    const list = (xs: string[]) => xs.slice(0, 10).map(f => `- ${f}`).join('\n') + (xs.length > 10 ? `\n- ...and ${xs.length - 10} more` : '');
+    const say = (text: string) => { try { this.message(run, 'pm', text); } catch { /* the run may be gone */ } };
+    if (restored.length) say(`Put back ${restored.length} tracked file(s) the job changed (build files the repo tracks), so your repos are as before:\n${list(restored)}`);
+    if (left.length) say(`New files the job left inside your repos (not ignored by git, so check them):\n${list(left)}`);
   }
 
   /** Resume each owning dev's session with its issues, in parallel, then commit. */
@@ -1242,7 +1302,7 @@ ${lock.output}`);
     let res: RunResult;
     try {
       res = await this.opts.runner.run({
-        cwd, role, prompt, resume, allowedTools: ROLE_TOOLS[role], maxTurns, signal: ac.signal, ...this.modelOf(run),
+        cwd, role, prompt, resume, allowedTools: run.plan?.ops && role !== 'pm' ? OPS_TOOLS : ROLE_TOOLS[role], maxTurns, signal: ac.signal, ...this.modelOf(run),
         ...this.effortOf(run, role, stage), ...this.addDirsOf(run),
         onEvent: (e: RunnerEvent) => {
           if (run.ended) return;
