@@ -16,7 +16,7 @@ import { MAX_TURNS, OPS_TOOLS, ROLE_TOOLS } from '../claude/roles';
 import {
   bouncePrompt, CONTINUE, deliverNotesPrompt, diffSummary, fixJsonPrompt, followUpPrompt, planPrompt, previousContext,
   projectDocsRule, repoContext, reviewPrompt, SHARED_MODULES_RULE, stagePrompt, teamMemoryBlock, testPrompt, withOwnerNotes,
-  unmergedRule, opsPrompt,
+  unmergedRule, opsPrompt, pullConflictRule, joinPrompt,
 } from '../claude/prompts';
 import type { MemoryStore } from '../memory';
 import { Installer, needsApproval, parseInstallRequests } from '../installer';
@@ -30,7 +30,8 @@ export interface Runner { run(o: RunOptions): Promise<RunResult> }
 export type GitApi = Pick<typeof realGit,
   'isRepo' | 'hasCommit' | 'baseInfo' | 'createWorktree' | 'commitAll' | 'diff' | 'mergeIntoBase' | 'removeWorktree' | 'slug'
   | 'attachWorktree' | 'branchExists' | 'excludePath' | 'detectRepos'>
-  & Partial<Pick<typeof realGit, 'mergeBlockers' | 'statusMap' | 'restorePaths'>>;
+  & Partial<Pick<typeof realGit, 'startMerge' | 'conflictMarkers' | 'saveLocalChanges' | 'untrackedFiles' | 'workingDiff'
+    | 'workingSignature' | 'commitWorking' | 'switchBranch' | 'mergeBlockers' | 'statusMap' | 'restorePaths'>>;
 
 export interface ClaudeOrchestratorOptions {
   log: TicketLog;
@@ -70,6 +71,11 @@ const GATE_DECISIONS: Record<GateKind, GateDecision[]> = {
   plan: ['approved', 'changes'], final: ['approved', 'changes'], stuck: ['retry', 'accept', 'cancel'], install: ['approved', 'skip'],
 };
 export const MAX_BOUNCES = 3;
+
+/** "Saved your uncommitted changes (a, b) as a commit first. " — empty when nothing had to be saved. */
+const savedNote = (files?: string[]) => (files?.length
+  ? `Saved your uncommitted changes (${files.slice(0, 5).join(', ')}${files.length > 5 ? `, +${files.length - 5} more` : ''}) as a commit first. `
+  : '');
 export const AUTOPILOT_RETRY = 'Autopilot: one more round — the last fixes did not converge, try a different approach.';
 export const NOT_A_GIT_REPO = 'not-a-git-repo';
 const EDITORS: RoleId[] = ['frontend', 'backend', 'devops', 'uiux', 'writer'];
@@ -83,12 +89,16 @@ interface Issue { role: RoleId; file?: string; note: string }
 interface Unit {
   name: string; /** the owner's repo */ repo: string; /** its worktree */ path: string; branch: string;
   base: { branch: string; head: string }; merged?: boolean;
+  /** In place: files already untracked when the ticket started (not part of its diff or commit). */
+  preUntracked?: string[];
   /** `<path>/node_modules` is a junction to the owner's repo's node_modules. */
   sharedModules?: boolean;
 }
 /** Where the non-PM roles work: the one worktree (single repo) or a plain folder holding one worktree per repo. */
 interface Ws {
   path: string; multi: boolean; units: Unit[];
+  /** Work in my folder: the units are the owner's own repos (never removed); no branch, nothing to merge. */
+  inPlace?: boolean;
   /** Multi-repo: the parent folder's CLAUDE.md / docs were copied into `<path>/_project/`. */
   docs?: boolean;
 }
@@ -115,6 +125,8 @@ interface Run {
   usage: { turns: number; costUsd: number; durationMs: number };
   /** The final merge is in progress: cancel is refused. */
   merging?: boolean;
+  /** In place: the folder's fingerprint at the last "commit" point (tells whether a fix round changed anything). */
+  lastSig?: string;
   /** Set once the ticket ended (done/failed/cancelled): late async results are dropped. */
   ended: boolean;
   /** Follow-up: the parent ticket (loaded when this ticket starts, after the parent ended). */
@@ -195,6 +207,7 @@ export class ClaudeOrchestrator implements Orchestrator {
       ...(opts.parentTicketId ? { parentTicketId: opts.parentTicketId } : {}),
       ...(opts.mode ? { mode: opts.mode } : {}),
       ...(opts.attachments?.length ? { attachments: opts.attachments.map(a => ({ ...a })) } : {}),
+      ...(opts.pull?.length ? { pull: opts.pull.map(p => ({ ...p, files: [...p.files] })) } : {}),
     };
     const run = this.newRun(project, ticket, 0);
     this.emit(run, { type: 'ticket.created', ticket });
@@ -334,6 +347,11 @@ export class ClaudeOrchestrator implements Orchestrator {
   current(projectId: string) { const id = this.currentByProject.get(projectId); return id ? this.runs.get(id)!.ticket : undefined; }
   queue(projectId: string) { return (this.queues.get(projectId) ?? []).map(id => this.runs.get(id)!.ticket); }
   find(ticketId: string) { return this.runs.get(ticketId)?.ticket; }
+  merging(projectId: string): boolean {
+    const id = this.currentByProject.get(projectId);
+    const run = id ? this.runs.get(id) : undefined;
+    return !!run && !!run.merging && !run.ended;
+  }
   busyRoles(projectId: string): RoleId[] {
     const t = this.current(projectId);
     if (!t) return [];
@@ -404,7 +422,7 @@ export class ClaudeOrchestrator implements Orchestrator {
     const seen = new Set<string>();
     for (let t = run.parent; t && !seen.has(t.id); t = t.answered && t.parentTicketId ? this.parentOf(t) : undefined) {
       seen.add(t.id);
-      if (t.workspace) return t.workspace.merged ? undefined : t.workspace;
+      if (t.workspace) return t.workspace.merged || t.workspace.inPlace ? undefined : t.workspace;
     }
     return undefined;
   }
@@ -499,15 +517,44 @@ ${rule}`;
     const prose = mode === 'ticket' ? undefined : (text: string): PmReply => ({ kind: 'answer', answer: text.trim() });
     const reply = await this.structured(run, 'pm', 'plan', folder, prompt, resume, pmValidator(run.project.team, mode), what, fresh, prose);
     if (reply.memory?.length) run.lessons = [...(run.lessons ?? []), ...reply.memory];
+    if (reply.branch) await this.switchBranch(run, reply.branch);
     if (reply.kind === 'answer') return this.answer(run, reply.answer, reply.merge === true);
     const { projectMap, ...clean } = reply.plan;
     run.plan = clean;
     if (projectMap) run.projectMap = projectMap;
     this.emit(run, { type: 'ticket.plan', plan: clean });
-    const auto = !!(this.opts.getProject?.(run.project.id) ?? run.project).autopilot;
+    const auto = this.autoGates(run);
     this.message(run, 'pm', `Plan ready: ${clean.tasks.length} tasks. ${auto ? 'Autopilot is on: starting the work.' : 'Waiting for your approval.'}`);
     this.state(run, 'pm', 'waiting');
     this.openGate(run, 'plan', clean);
+  }
+
+  /**
+   * The PM asked for a branch (the owner wanted one): create it / switch to it in each of the owner's repos before any
+   * worktree is made, so the work starts from it and merges into it. Refused while another ticket of this project
+   * holds a worktree (it would no longer find its base branch checked out). Best effort: failures are told, not fatal.
+   */
+  private async switchBranch(run: Run, name: string) {
+    if (!this.git.switchBranch) return;
+    const pid = run.project.id;
+    const busy = [...this.runs.values()].some(r => r !== run && r.project.id === pid && !r.ended && !!r.ws);
+    const pws = run.parent?.workspace;
+    if (busy || run.ws || (pws && !pws.merged && !pws.inPlace)) {
+      this.message(run, 'pm', `I did not switch to branch "${name}": another ticket's work is still waiting to merge into ` +
+        `the current branch. Ask again once it is done (or cancelled).`);
+      return;
+    }
+    const targets = run.repos?.length ? run.repos.map(r => ({ name: r.name, path: r.path })) : [{ name: '', path: run.project.folder }];
+    const lines: string[] = [];
+    for (const t of targets) {
+      const r = await this.git.switchBranch(t.path, name);
+      this.alive(run);
+      const who = t.name ? `${t.name}: ` : '';
+      lines.push(r.ok
+        ? `${who}${r.created ? `created branch \`${r.branch}\` from \`${r.previous}\` and switched to it` : r.previous === r.branch ? `already on \`${r.branch}\`` : `switched to \`${r.branch}\` (was \`${r.previous}\`)`}`
+        : `${who}could not switch to \`${name}\`: ${r.error}`);
+    }
+    this.message(run, 'pm', lines.join('\n'));
   }
 
   /**
@@ -546,6 +593,7 @@ ${rule}`;
       await this.attachAll(run.ws);
       this.alive(run);
       await this.provisionAgents(run);
+      await this.beginPull(run);
       return;
     }
     const pws = this.unmergedWork(run);
@@ -569,6 +617,7 @@ ${rule}`;
         return;
       }
     }
+    if (this.goesDirect(run)) return this.prepareInPlace(run);
     const wsPath = workspacePath(this.opts.dataDir, run.project.id, run.ticket.id);
     const branch = `office/${this.git.slug(run.ticket.title)}-${run.ticket.id.slice(0, 6)}`;
     if (run.repos?.length) {
@@ -596,6 +645,7 @@ ${rule}`;
     await this.shareModules(run.ws);
     await this.provisionAgents(run);
     this.workspace(run);
+    await this.beginPull(run);
     const ws = run.ws;
     if (run.projectMap && !ws.multi) {
       const f = path.join(ws.path, MAP_FILE);
@@ -615,6 +665,38 @@ ${rule}`;
       this.log(run, 'pm', `Working on branch ${ws.units[0].branch} in ` +
         ws.units.map(u => `${u.name} (base ${u.base.branch} @ ${u.base.head.slice(0, 7)}${u.branch !== ws.units[0].branch ? `, branch ${u.branch}` : ''})`).join(', '));
     }
+  }
+
+  /** The ticket's pull entries matched to their worktrees (a pull-conflict ticket). */
+  private pullUnits(run: Run): { u: Unit; ref: string; files: string[] }[] {
+    const ws = run.ws;
+    if (!run.ticket.pull?.length || !ws) return [];
+    return run.ticket.pull.flatMap(p => {
+      const u = ws.units.find(x => x.name === p.repo) ?? (ws.multi ? undefined : ws.units[0]);
+      return u ? [{ u, ref: p.ref, files: p.files }] : [];
+    });
+  }
+
+  /** Pull-conflict ticket: start merging the remote branch in each worktree, leaving the conflict markers for the team. */
+  private async beginPull(run: Run) {
+    if (!this.git.startMerge) return;
+    for (const { u, ref } of this.pullUnits(run)) {
+      const r = await this.git.startMerge(u.path, ref);
+      this.alive(run);
+      if (!r.started) continue;
+      const where = run.ws!.multi ? `${u.name}: ` : '';
+      this.log(run, 'pm', `${where}merging ${ref} into ${u.branch}${r.conflicts.length ? ` — conflicts in ${r.conflicts.join(', ')}` : ' (no conflicts left)'}`);
+    }
+  }
+
+  /** Pull-conflict ticket: conflicted files that still hold git markers ("repo/file" in a multi-repo project). */
+  private async leftMarkers(run: Run): Promise<string[]> {
+    if (!this.git.conflictMarkers) return [];
+    const out: string[] = [];
+    for (const { u, files } of this.pullUnits(run)) {
+      for (const file of await this.git.conflictMarkers(u.path, files)) out.push(run.ws!.multi ? `${u.name}/${file}` : file);
+    }
+    return out;
   }
 
   /** Re-attach every unit's branch whose worktree is gone (Resume / follow-up after the worktree was removed). */
@@ -644,11 +726,74 @@ ${rule}`;
     }
   }
 
+  /** Gates decide themselves: Autopilot, or Work in my folder (no approvals, like Claude Code). Read fresh. */
+  private autoGates(run: Run): boolean {
+    const p = this.opts.getProject?.(run.project.id) ?? run.project;
+    return !!p.autopilot || this.goesDirect(run);
+  }
+
+  /** Does this ticket work in the owner's folder? Once its workspace exists that decides; pull conflicts never do. */
+  private goesDirect(run: Run): boolean {
+    if (run.ws) return !!run.ws.inPlace;
+    const p = this.opts.getProject?.(run.project.id) ?? run.project;
+    return !!p.direct && !run.ticket.pull?.length && !!this.git.commitWorking && !!this.git.workingDiff;
+  }
+
+  /**
+   * Work in my folder: the agents edit the owner's repos directly, so ▶ Run shows every change live. The owner's own
+   * uncommitted edits are saved as a commit first, so the ticket's diff and its commit hold only the team's work.
+   */
+  private async prepareInPlace(run: Run) {
+    const repos = run.repos?.length ? run.repos.map(r => ({ name: r.name, path: r.path })) : [{ name: '', path: run.project.folder }];
+    const units: Unit[] = [];
+    const saved: string[] = [];
+    for (const r of repos) {
+      let info = await this.git.baseInfo(r.path);
+      if (!info.clean && this.git.saveLocalChanges) {
+        const files = await this.git.saveLocalChanges(r.path, `Save local changes before "${run.ticket.title}" (Pixel Office)`);
+        if (files.length) { saved.push(...files.map(x => (r.name ? `${r.name}/${x}` : x))); info = await this.git.baseInfo(r.path); }
+      }
+      const preUntracked = this.git.untrackedFiles ? (await this.git.untrackedFiles(r.path)).slice(0, 5000) : [];
+      units.push({ name: r.name, repo: r.path, path: r.path, branch: info.branch, base: { branch: info.branch, head: info.head },
+        ...(preUntracked.length ? { preUntracked } : {}) });
+    }
+    this.alive(run);
+    run.ws = { path: run.project.folder, multi: !!run.repos?.length, units, inPlace: true };
+    await this.provisionAgents(run);
+    this.workspace(run);
+    if (run.projectMap && !run.ws.multi) {
+      const f = path.join(run.ws.path, MAP_FILE);
+      fs.mkdirSync(path.dirname(f), { recursive: true });
+      fs.writeFileSync(f, run.projectMap);
+    }
+    const where = run.ws.multi ? units.map(u => `${u.name} (${u.branch})`).join(', ') : `your folder on ${units[0].branch}`;
+    this.message(run, 'pm', `${savedNote(saved)}Working directly in ${where}: changes show up as the team saves them (▶ Run). ` +
+      'One commit at the end; nothing to approve.');
+  }
+
+  /** In place, all stages done: commit what the team changed (one commit per repo) and end. Nothing to merge. */
+  private async finishInPlace(run: Run) {
+    const ws = run.ws!;
+    const msg = `office: ${run.ticket.title}`;
+    const done: string[] = [];
+    for (const u of ws.units) {
+      const sha = await this.git.commitWorking!(u.repo, msg, u.preUntracked);
+      if (sha) { u.merged = true; done.push(`${ws.multi ? `${u.name}: ` : ''}${sha.slice(0, 7)} on ${u.branch}`); }
+    }
+    this.alive(run);
+    this.workspace(run, done.length > 0);
+    this.message(run, 'pm', done.length
+      ? `All stages done. Committed "${msg}" (${done.join(', ')}). It is already in your folder: ▶ Run shows it.`
+      : 'All stages done. No files were changed, so there is nothing to commit.');
+    this.finish(run, 'done');
+  }
+
   /**
    * Remove every unit's worktree (branches kept) and the workspace folder. Never throws: a file still locked
    * (dotnet/MSBuild, a test runner) must not fail a ticket whose work is done; leftovers are reported in the log.
    */
   private async removeWs(run: Run, ws: Ws) {
+    if (ws.inPlace) return; // the owner's own folder: nothing of ours to remove
     await this.freeFolder(run, ws.path);
     const left: string[] = [];
     for (const u of ws.units) {
@@ -671,7 +816,9 @@ ${rule}`;
     const ws = run.ws!;
     const out: { path: string; patch: string }[] = [];
     for (const u of ws.units) {
-      const files = await this.git.diff(u.repo, u.base.head, u.branch);
+      const files = ws.inPlace && this.git.workingDiff
+        ? await this.git.workingDiff(u.repo, u.base.head, u.preUntracked)
+        : await this.git.diff(u.repo, u.base.head, u.branch);
       out.push(...(ws.multi ? files.map(f => ({ ...f, path: `${u.name}/${f.path}` })) : files));
     }
     return out;
@@ -713,6 +860,7 @@ ${rule}`;
     // the PM works in the owner's folder and reads the parent docs there; the others get the workspace copy
     if (role !== 'pm' && run.ws?.docs) parts.push(projectDocsRule(run.project.folder, PROJECT_DOCS_DIR));
     if (run.ws?.units.some(u => u.sharedModules)) parts.push(SHARED_MODULES_RULE);
+    if (run.ticket.pull?.length) parts.push(pullConflictRule(run.ticket.pull, !!(run.ws?.multi ?? run.repos?.length), role));
     const files = attachmentsNote(run.ticket.attachments);
     if (files) parts.push(files);
     const memory = this.memoryOf(run);
@@ -741,7 +889,8 @@ ${rule}`;
       fs.copyFileSync(path.join(src, f), path.join(dst, f));
     }
     // a multi-repo workspace root is not a repo: nothing to exclude there
-    if (!run.ws.multi) await this.git.excludePath(run.ws.path, '/.claude/agents/');
+    // in place it is the owner's own repo: leave their git settings alone (the final commit skips the office folders)
+    if (!run.ws.multi && !run.ws.inPlace) await this.git.excludePath(run.ws.path, '/.claude/agents/');
     this.alive(run);
     this.provisionDocs(run);
   }
@@ -795,13 +944,16 @@ ${rule}`;
   }
 
   /**
-   * Route review/test issues to roles that can fix them: tasked editable roles keep theirs (qa only for test files
-   * flagged by review); everything else (pm, reviewers, untasked or off-team roles) goes to every tasked builder.
+   * Route review/test issues to roles that can fix them: an editable role on the team keeps its items even when the
+   * plan did not task it (e.g. a frontend fix found on a writer-only ticket: the writer would not touch component
+   * code, so the item would bounce until the ticket is stuck); qa keeps test files flagged by review. Everything else
+   * (pm, reviewers, off-team roles) goes to every tasked builder.
    */
   private route(run: Run, stage: BounceFrom, issues: Issue[]): Issue[] {
     const tasked = this.tasked(run);
-    const can = (i: Issue) => tasked.has(i.role) && (EDITORS.includes(i.role)
-      || (i.role === 'qa' && stage === 'review' && !!i.file && TEST_FILE.test(i.file)));
+    const team = run.project.team;
+    const can = (i: Issue) => (EDITORS.includes(i.role) && team.includes(i.role))
+      || (tasked.has(i.role) && i.role === 'qa' && stage === 'review' && !!i.file && TEST_FILE.test(i.file));
     let fixers = this.rolesFor(run, 'build');
     if (!fixers.length) fixers = [...tasked].filter(r => EDITORS.includes(r));
     const out: Issue[] = [];
@@ -832,6 +984,9 @@ ${rule}`;
     const files = await this.diffAll(run);
     this.alive(run);
     this.emit(run, { type: 'ticket.diff', files });
+    const left = await this.leftMarkers(run);
+    if (left.length) this.message(run, 'pm', `Warning: git conflict markers are still in ${left.join(', ')}. Ask for changes before approving.`);
+    if (run.ws?.inPlace) return this.finishInPlace(run);
     this.message(run, 'pm', 'All stages done. Please review the final changes.');
     this.openGate(run, 'final', null);
   }
@@ -886,6 +1041,15 @@ ${rule}`;
       if (unassigned.length) {
         this.message(run, 'pm', `Some ${stage} findings are for roles not on this team; passing them to the builders:\n` +
           unassigned.map(i => `- [${i.role}] ${i.file ? i.file + ': ' : ''}${i.note}`).join('\n'));
+      }
+      // pull-conflict ticket: conflict markers left in a file always send the work back, whatever the verdicts said
+      if (stage === 'review') {
+        const left = await this.leftMarkers(run);
+        this.alive(run);
+        if (left.length) approved = false;
+        for (const file of left) {
+          issues.push({ role: 'pm', file, note: "Unresolved git conflict markers (<<<<<<< ======= >>>>>>>) remain in this file. Resolve them, keeping both sides' intent." });
+        }
       }
       const all: Issue[] = [...issues, ...unassigned];
       // only outside-the-repo items: nothing the team can fix, so it passes (unless a verdict rejected without items)
@@ -1004,7 +1168,9 @@ ${rule}`;
       const mine = issues.filter(i => i.role === role);
       const notes = this.takeNotes(run, role);
       const extra = notes.length ? mine.concat(notes.map(n => ({ role, note: `Owner: ${n}` }))) : mine;
-      return this.exec(run, role, 'build', run.ws!.path, bouncePrompt(extra), run.sessions[role]);
+      // a role joining now (no session: the plan did not task it) gets the ticket, plan and repo context first
+      const prompt = run.sessions[role] ? bouncePrompt(extra) : this.ctx(run, joinPrompt(run.ticket.title, run.plan) + bouncePrompt(extra), role);
+      return this.exec(run, role, 'build', run.ws!.path, prompt, run.sessions[role]);
     }));
     this.alive(run);
     run.idleBounce = !(await this.commit(run, `office: fixes (${owners.join(', ')})`));
@@ -1027,7 +1193,9 @@ ${rule}`;
   }
 
   private async approveFinal(run: Run) {
-    await this.mergeWork(run, run.ws!);
+    const ws = run.ws!;
+    if (ws.inPlace) return this.finishInPlace(run);
+    await this.mergeWork(run, ws);
     this.finish(run, 'done');
   }
 
@@ -1049,12 +1217,13 @@ ${rule}`;
     }
     if (!ws.multi) {
       const u = ws.units[0];
-      const res = await this.git.mergeIntoBase(u.repo, u.branch, u.base.branch);
+      // an approved ticket always lands: the owner's uncommitted edits are saved as a commit first, never a reason to stop
+      const res = await this.git.mergeIntoBase(u.repo, u.branch, u.base.branch, { saveChanges: true });
       this.alive(run);
       if (res.merged) {
         u.merged = true;
         this.workspace(run, true);
-        this.message(run, 'pm', `Merged ${u.branch} into ${u.base.branch}.`);
+        this.message(run, 'pm', `${savedNote(res.saved)}Merged ${u.branch} into ${u.base.branch}.`);
       } else {
         this.message(run, 'pm', `Merge pending: ${res.reason}\nYour work is safe on branch ${u.branch}. To merge it yourself, run:\n${res.instructions}`);
       }
@@ -1088,7 +1257,7 @@ ${rule}`;
    */
   private openGate(run: Run, gate: GateKind, payload: unknown) {
     this.emit(run, { type: 'gate.open', gate, payload });
-    if (!(this.opts.getProject?.(run.project.id) ?? run.project).autopilot) return;
+    if (!this.autoGates(run)) return;
     let decision: GateDecision | null = gate === 'stuck' ? null : 'approved';
     let note = 'autopilot';
     if (gate === 'stuck' && !run.autoRetried) {
@@ -1185,10 +1354,8 @@ ${lock.output}`);
         problems.push({ u, reason: 'the repo is not on a branch (detached HEAD)', instructions: manual(u) });
       } else if (info.branch !== u.base.branch) {
         problems.push({ u, reason: `the base branch "${u.base.branch}" is not checked out (currently on "${info.branch}")`, instructions: manual(u) });
-      } else if (!info.clean && (this.git.mergeBlockers ? await this.git.mergeBlockers(u.repo, u.branch) : true)) {
-        problems.push({ u, reason: 'it has uncommitted changes to files this work changes (or staged changes)',
-          instructions: `cd "${u.repo}"\n# commit or stash your changes, then:\ngit checkout ${u.base.branch}\ngit merge --no-ff ${u.branch}` });
       }
+      // uncommitted changes are no problem: mergeIntoBase saves them as a commit first
     }
     this.alive(run);
     if (problems.length) {
@@ -1200,9 +1367,10 @@ ${lock.output}`);
     const merged: { u: Unit; sha: string }[] = [];
     for (let i = 0; i < changed.length; i++) {
       const u = changed[i];
-      const res = await this.git.mergeIntoBase(u.repo, u.branch, u.base.branch);
+      const res = await this.git.mergeIntoBase(u.repo, u.branch, u.base.branch, { saveChanges: true });
       if (res.merged) {
         u.merged = true;
+        if (res.saved?.length) this.message(run, 'pm', `${u.name}: ${savedNote(res.saved).trim()}`);
         merged.push({ u, sha: (await this.git.baseInfo(u.repo)).head });
         continue;
       }
@@ -1365,11 +1533,12 @@ ${lock.output}`);
     const ws = run.ws;
     if (!ws) return;
     const first = ws.units[0];
-    const w: Workspace = { branch: first.branch, worktree: ws.path, base: { ...first.base }, ...(merged ? { merged } : {}) };
+    const w: Workspace = { branch: first.branch, worktree: ws.path, base: { ...first.base }, ...(merged ? { merged } : {}),
+      ...(ws.inPlace ? { inPlace: true } : {}), ...(ws.inPlace && !ws.multi && first.preUntracked?.length ? { preUntracked: first.preUntracked } : {}) };
     if (ws.multi) {
       w.repos = ws.units.map(u => ({
         name: u.name, path: u.path, branch: u.branch, base: { ...u.base }, detached: u.base.branch === 'HEAD',
-        ...(u.merged ? { merged: true } : {}),
+        ...(u.merged ? { merged: true } : {}), ...(u.preUntracked?.length ? { preUntracked: u.preUntracked } : {}),
       }));
     }
     this.emit(run, { type: 'ticket.workspace', workspace: w });
@@ -1379,6 +1548,14 @@ ${lock.output}`);
   /** Commits every unit; true when any of them had changes (a git double that returns nothing counts as changed). */
   private async commit(run: Run, msg: string): Promise<boolean> {
     if (!run.ws) return false;
+    if (run.ws.inPlace) {
+      if (!this.git.workingSignature) return true;
+      const sig = (await Promise.all(run.ws.units.map(u => this.git.workingSignature!(u.repo)))).join(',');
+      this.alive(run);
+      const changed = sig !== run.lastSig;
+      run.lastSig = sig;
+      return changed;
+    }
     let changed = false;
     for (const u of run.ws.units) if ((await this.git.commitAll(u.path, msg)) !== false) changed = true;
     this.alive(run);
@@ -1485,16 +1662,17 @@ export const workspacePath = (dataDir: string, projectId: string, ticketId: stri
 function restoreWs(folder: string, w: Workspace): Ws {
   if (w.repos?.length) {
     return {
-      path: w.worktree, multi: true,
+      path: w.worktree, multi: true, ...(w.inPlace ? { inPlace: true } : {}),
       // the parent-docs copy outlives a restart: keep the prompt hint for it
       ...(fs.existsSync(path.join(w.worktree, PROJECT_DOCS_DIR)) ? { docs: true } : {}),
       units: w.repos.map(r => ({
         name: r.name, repo: path.join(folder, r.name), path: r.path, branch: r.branch, base: { ...r.base },
-        ...(r.merged ? { merged: true } : {}),
+        ...(r.merged ? { merged: true } : {}), ...(r.preUntracked?.length ? { preUntracked: r.preUntracked } : {}),
       })),
     };
   }
-  return { path: w.worktree, multi: false, units: [{ name: '', repo: folder, path: w.worktree, branch: w.branch, base: { ...w.base } }] };
+  return { path: w.worktree, multi: false, ...(w.inPlace ? { inPlace: true } : {}),
+    units: [{ name: '', repo: folder, path: w.worktree, branch: w.branch, base: { ...w.base }, ...(w.preUntracked?.length ? { preUntracked: w.preUntracked } : {}) }] };
 }
 
 const roleName = (r: RoleId) => r === 'pm' ? 'The PM' : `The ${r} agent`;

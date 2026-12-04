@@ -17,6 +17,15 @@ describe('ProjectStore', () => {
     expect(() => s.update(p.id, { autopilot: 'yes' as any })).toThrow(ValidationError);
   });
 
+  it('direct (work in my folder): stored when boolean, rejected otherwise', () => {
+    const s = newStore();
+    const p = s.add(input());
+    expect(p.direct).toBeUndefined();
+    expect(s.update(p.id, { direct: true }).direct).toBe(true);
+    expect(s.update(p.id, { direct: false }).direct).toBe(false);
+    expect(() => s.update(p.id, { direct: 1 as any })).toThrow(ValidationError);
+  });
+
   it('assigns slots in order; a removal closes the gap (later rooms move up), new projects go last', () => {
     const s = newStore();
     const a = s.add(input()), b = s.add(input()), c = s.add(input()), d = s.add(input());

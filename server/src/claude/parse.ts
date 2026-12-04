@@ -63,7 +63,14 @@ export const testValidator = (team: RoleId[]) => (v: unknown): TestVerdict | nul
  * memory: the PM's lessons for the team memory (added once the ticket/answer completes).
  * merge: on an answer, the owner asked to merge this conversation's unmerged branch (the office merges it).
  */
-export type PmReply = ({ kind: 'plan'; plan: PlanWithMap } | { kind: 'answer'; answer: string; merge?: boolean }) & { memory?: string[] };
+export type PmReply = ({ kind: 'plan'; plan: PlanWithMap } | { kind: 'answer'; answer: string; merge?: boolean }) & { memory?: string[]; branch?: string };
+
+/** Optional `"branch"`: the branch the owner asked for (the office creates/switches to it); anything malformed is dropped. */
+export const branchOf = (v: unknown): string | undefined => {
+  if (typeof v !== 'string') return undefined;
+  const b = v.trim();
+  return b && b.length <= 120 && !/\s/.test(b) && !b.startsWith('-') ? b : undefined;
+};
 
 /** Optional `"memory"` lessons: ≤ 3 non-empty strings ≤ 200 chars; anything malformed is dropped, never a parse failure. */
 export const lessonsOf = (v: unknown): string[] => Array.isArray(v)
@@ -75,7 +82,8 @@ export const pmValidator = (team: RoleId[], mode: TicketMode) => (v: unknown): P
   const reply = pmReply(team, mode, v);
   if (!reply) return null;
   const memory = lessonsOf(isObj(v) ? v.memory : undefined);
-  return memory.length ? { ...reply, memory } : reply;
+  const branch = branchOf(isObj(v) ? v.branch : undefined);
+  return { ...reply, ...(memory.length ? { memory } : {}), ...(branch ? { branch } : {}) };
 };
 
 function pmReply(team: RoleId[], mode: TicketMode, v: unknown): PmReply | null {

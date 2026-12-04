@@ -334,7 +334,7 @@ describe('ClaudeOrchestrator', () => {
     o.decide(t2.id, 'stuck', 'cancel');
     await o.idle();
     expect(o.find(t2.id)!.status).toBe('cancelled');
-  });
+  }, 30_000); // three review rounds + a retry: ~5 s on a busy machine, over vitest's default 5 s
 
   it('QA failures bounce to the owning dev; unassigned items go to the PM feed', async () => {
     const o = make();
@@ -464,19 +464,31 @@ describe('ClaudeOrchestrator', () => {
     expect(runner.calls.every(c => c.o.role === 'pm' || c.o.cwd !== repo)).toBe(true);
   });
 
-  it('final approve with a dirty tree → done anyway with merge-pending instructions', async () => {
+  it('final approve with uncommitted changes → they are saved as a commit, then the work merges (untracked files left alone)', async () => {
     const o = make();
     const t = await toFinal(o, repo);
-    fs.writeFileSync(path.join(repo, 'ui.txt'), 'x');
-    const before = git(repo, 'rev-parse', 'HEAD');
+    fs.writeFileSync(path.join(repo, 'a.txt'), 'my edit\n');
+    fs.writeFileSync(path.join(repo, 'scratch.txt'), 'x');
     o.decide(t.id, 'final', 'approved');
     await o.idle();
     expect(o.find(t.id)!.status).toBe('done');
-    expect(git(repo, 'rev-parse', 'HEAD')).toBe(before);
     const msg = pmText();
-    expect(msg).toMatch(/Merge pending/);
-    expect(msg).toContain('git merge --no-ff office/');
-    expect(git(repo, 'branch', '--list', 'office/*')).toContain('office/');
+    expect(msg).not.toMatch(/Merge pending/);
+    expect(msg).toContain('Saved your uncommitted changes (a.txt) as a commit first. Merged office/');
+    expect(git(repo, 'log', '--format=%s', '-3')).toContain('Save local changes before merging office/');
+    expect(fs.readFileSync(path.join(repo, 'a.txt'), 'utf8')).toBe('my edit\n');
+    expect(fs.existsSync(path.join(repo, 'ui.txt'))).toBe(true);
+    expect(git(repo, 'status', '--porcelain')).toBe('?? scratch.txt');
+  });
+
+  it('final approve when the base branch is not checked out → still merge pending (nothing is switched for the owner)', async () => {
+    const o = make();
+    const t = await toFinal(o, repo);
+    git(repo, 'checkout', '-q', '-b', 'elsewhere');
+    o.decide(t.id, 'final', 'approved');
+    await o.idle();
+    expect(pmText()).toMatch(/Merge pending: The base branch "main" is not checked out/);
+    expect(fs.existsSync(path.join(repo, 'ui.txt'))).toBe(false);
   });
 
   it('final changes → note passed to builders, build runs again', async () => {
@@ -562,6 +574,23 @@ describe('ClaudeOrchestrator', () => {
     expect(b).toHaveLength(1);
     expect(b[0].o.prompt).toContain('secret leak');
     expect(b[0].o.prompt).toContain('scope');
+  });
+
+  it('an item for an editable team role the plan did not task goes to that role (briefed on the ticket), not the writer', async () => {
+    const o = make();
+    runner.script = (c, n) => c.kind === 'review' && n === 1
+      ? { result: fence({ approved: false, issues: [{ role: 'frontend', file: 'components/Timeline.tsx', note: "end: '2022-05'" }] }) }
+      : c.kind === 'plan' ? { result: fence({ ...PLAN, summary: 'Tighten the copy', tasks: [{ role: 'writer', text: 'Copy deck', files: [] }, { role: 'techlead', text: 'Review', files: [] }] }) }
+        : undefined;
+    await toFinal(o, repo, ['pm', 'frontend', 'techlead', 'writer']);
+    expect(runner.of('writer', 'bounce')).toHaveLength(0);
+    const fe = runner.of('frontend', 'bounce');
+    expect(fe).toHaveLength(1);
+    expect(fe[0].o.prompt).toContain('You are joining this ticket');
+    expect(fe[0].o.prompt).toContain('Tighten the copy');
+    expect(fe[0].o.prompt).toContain("components/Timeline.tsx: end: '2022-05'");
+    expect(fe[0].o.prompt).not.toContain('[for frontend]');
+    expect(fe[0].o.resume).toBeUndefined();
   });
 
   it('issues for a tasked editable role go to that role only', async () => {
@@ -687,10 +716,11 @@ describe('ClaudeOrchestrator: follow-ups, resume, messages', () => {
 
   async function doneUnmerged(o: ClaudeOrchestrator) {
     const t = await toFinal(o, repo);
-    fs.writeFileSync(path.join(repo, 'ui.txt'), 'x');
+    // the base branch not checked out still stops the merge (uncommitted changes no longer do)
+    git(repo, 'checkout', '-q', '-b', 'elsewhere');
     o.decide(t.id, 'final', 'approved');
     await o.idle();
-    fs.rmSync(path.join(repo, 'ui.txt'));
+    git(repo, 'checkout', '-q', 'main');
     return t;
   }
 
@@ -941,6 +971,23 @@ describe('ClaudeOrchestrator: ask vs ticket', () => {
     expectAnswered(o, t.id, '- Save\n- Cancel');
   });
 
+  it('a "branch" in the PM reply: the office creates it and switches the owner folder to it', async () => {
+    const o = make();
+    runner.script = c => c.o.role === 'pm' ? { result: fence({ ...ANSWER, branch: 'table-tales-motion' }) } : undefined;
+    const t = await ask(o, 'auto', 'can you create a branch table-tales-motion?');
+    expect(execFileSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: repo, encoding: 'utf8' }).trim()).toBe('table-tales-motion');
+    expect(pmText()).toContain('created branch `table-tales-motion`');
+    expect(o.find(t.id)!.status).toBe('done');
+  });
+
+  it('a "branch" with a plan: the switch happens before the plan gate, so the work merges into it', async () => {
+    const o = make();
+    runner.script = c => c.o.role === 'pm' ? { result: fence({ kind: 'plan', ...PLAN, branch: 'feature/link' }) } : undefined;
+    const t = await ask(o, 'auto', 'On a new branch, add a forgot password link');
+    expect(o.find(t.id)!.openGate).toBe('plan');
+    expect(execFileSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: repo, encoding: 'utf8' }).trim()).toBe('feature/link');
+  });
+
   it('auto: a plan reply still goes to the plan gate', async () => {
     const o = make();
     runner.script = c => c.o.role === 'pm' ? { result: fence({ kind: 'plan', ...PLAN }) } : undefined;
@@ -1031,26 +1078,14 @@ describe('ClaudeOrchestrator: ask vs ticket', () => {
     expect(o.find(t2.id)!.openGate).toBe('plan');
   });
 
-  it('an uncommitted change to a file the work does not touch no longer blocks the final merge', async () => {
-    const o = make();
-    const t = await toFinal(o, repo);
-    fs.writeFileSync(path.join(repo, 'a.txt'), 'owner edit\n'); // tracked, modified, not in the branch
-    o.decide(t.id, 'final', 'approved');
-    await o.idle();
-    expect(o.find(t.id)!.workspace!.merged).toBe(true);
-    expect(fs.existsSync(path.join(repo, 'ui.txt'))).toBe(true);
-    expect(fs.readFileSync(path.join(repo, 'a.txt'), 'utf8')).toBe('owner edit\n');
-    expect(git(repo, 'diff', '--name-only')).toBe('a.txt');
-  });
-
   it('owner asks to merge in a later chat turn → the office merges the unmerged work (past answered turns)', async () => {
     const o = make();
-    // the final merge is skipped: the owner's folder has a change to a file the work also changes
+    // the final merge is skipped: the base branch is not checked out at that moment
     const t1 = await toFinal(o, repo);
-    fs.writeFileSync(path.join(repo, 'ui.txt'), 'x');
+    git(repo, 'checkout', '-q', '-b', 'elsewhere');
     o.decide(t1.id, 'final', 'approved');
     await o.idle();
-    fs.rmSync(path.join(repo, 'ui.txt'));
+    git(repo, 'checkout', '-q', 'main');
     const branch = o.find(t1.id)!.workspace!.branch;
     expect(pmText()).toMatch(/Merge pending/);
     const before = git(repo, 'rev-parse', 'HEAD');
@@ -1335,14 +1370,14 @@ describe('ClaudeOrchestrator: multi-repo projects', { timeout: 30_000 }, () => {
     expect(w.repos!.find(r => r.name === 'aspnet-core')!.merged).toBeUndefined();
   });
 
-  it('preflight: one changed repo dirty → nothing merged, per-repo instructions, done', async () => {
+  it('preflight: one changed repo off its base branch → nothing merged, per-repo instructions, done', async () => {
     const o = make();
     const t = await toPlanGate(o, parent);
     writes();
     o.decide(t.id, 'plan', 'approved');
     await o.idle();
     const heads = [git(fe, 'rev-parse', 'HEAD'), git(be, 'rev-parse', 'HEAD')];
-    fs.writeFileSync(path.join(be, 'api.txt'), 'x');
+    git(be, 'checkout', '-q', '-b', 'elsewhere');
     o.decide(t.id, 'final', 'approved');
     await o.idle();
     expect(o.find(t.id)!.status).toBe('done');
@@ -1516,10 +1551,11 @@ describe('ClaudeOrchestrator: multi-repo projects', { timeout: 30_000 }, () => {
     writes();
     o.decide(t1.id, 'plan', 'approved');
     await o.idle();
-    fs.writeFileSync(path.join(fe, 'ui.txt'), 'x');
+    const feBase = git(fe, 'rev-parse', '--abbrev-ref', 'HEAD');
+    git(fe, 'checkout', '-q', '-b', 'elsewhere');
     o.decide(t1.id, 'final', 'approved');
     await o.idle();
-    fs.rmSync(path.join(fe, 'ui.txt'));
+    git(fe, 'checkout', '-q', feBase);
     const pw = o.find(t1.id)!.workspace!;
     expect(fs.existsSync(pw.worktree)).toBe(false);
     const t2 = o.startTicket(project(parent), 'More', { parentTicketId: t1.id });
@@ -1959,5 +1995,134 @@ describe('ClaudeOrchestrator: autopilot', () => {
     await o.idle();
     expect(o.find(t.id)!.openGate).toBe('plan');
     expect(of('gate.closed')).toHaveLength(0);
+  });
+});
+
+describe('ClaudeOrchestrator: ⬇ Pull conflict tickets', () => {
+  /** Owner repo on main with an origin; origin and the owner both changed a.txt → pulling conflicts. */
+  function conflicted() {
+    const repo = mkRepo();
+    const bare = tmp('po-bare-');
+    git(bare, 'init', '-q', '--bare');
+    git(repo, 'remote', 'add', 'origin', bare);
+    git(repo, 'push', '-q', '-u', 'origin', 'main');
+    const other = tmp('po-other-');
+    git(other, 'clone', '-q', '-b', 'main', bare, '.');
+    fs.writeFileSync(path.join(other, 'a.txt'), 'remote\n');
+    git(other, 'commit', '-q', '-am', 'remote change'); git(other, 'push', '-q');
+    fs.writeFileSync(path.join(repo, 'a.txt'), 'mine\n');
+    git(repo, 'commit', '-q', '-am', 'my change');
+    return repo;
+  }
+  const PULL = [{ repo: '', ref: 'origin/main', files: ['a.txt'] }];
+
+  it('the team resolves the conflict in a worktree; approving merges the remote work and the fix into the base', async () => {
+    const repo = conflicted();
+    expect(await realGit.pullBranch(repo)).toMatchObject({ ok: false, conflicts: ['a.txt'], ref: 'origin/main' });
+    const o = make();
+    runner.script = c => (c.kind === 'stage' && c.o.role === 'frontend' ? { result: 'resolved', write: { 'a.txt': 'mine + remote\n' } } : undefined);
+    const t = o.startTicket(project(repo), 'Resolve the pull conflict', { mode: 'ticket', pull: PULL });
+    expect(o.find(t.id)!.pull).toEqual(PULL);
+    await o.idle();
+    expect(runner.of('pm', 'plan')[0].o.prompt).toContain('already started that merge');
+    o.decide(t.id, 'plan', 'approved');
+    await o.idle();
+    const fe = runner.of('frontend', 'stage')[0].o;
+    expect(fe.prompt).toContain('conflict markers');
+    expect(fe.prompt).toContain('origin/main, conflicts in a.txt');
+    expect(runner.of('techlead', 'review')[0].o.prompt).toContain('Judge only the conflict resolution');
+    expect(pmText()).not.toContain('conflict markers are still');
+    expect(gates()).toEqual(['plan', 'final']);
+    o.decide(t.id, 'final', 'approved');
+    await o.idle();
+    expect(o.find(t.id)!.status).toBe('done');
+    expect(fs.readFileSync(path.join(repo, 'a.txt'), 'utf8')).toBe('mine + remote\n');
+    // the base now contains the remote commits: the next pull has nothing to bring
+    git(repo, 'merge-base', '--is-ancestor', 'origin/main', 'HEAD');
+    expect(await realGit.pullBranch(repo)).toMatchObject({ ok: true, upToDate: true });
+  });
+
+  it('markers left in a conflicted file send the work back to the builders, whatever the reviewers say', async () => {
+    const repo = conflicted();
+    await realGit.pullBranch(repo); // fetch origin/main
+    const o = make();
+    const t = o.startTicket(project(repo), 'Resolve the pull conflict', { mode: 'ticket', pull: PULL });
+    await o.idle();
+    o.decide(t.id, 'plan', 'approved');
+    await o.idle();
+    const wt = workspacePath(dataDir, 'p1', t.id);
+    expect(fs.readFileSync(path.join(wt, 'a.txt'), 'utf8')).toMatch(/^<<<<<<< /m);
+    const bounce = runner.calls.find(c => c.kind === 'bounce');
+    expect(bounce?.o.prompt).toContain('Unresolved git conflict markers');
+    expect(gates()).toContain('stuck');
+  });
+});
+
+describe('ClaudeOrchestrator: Work in my folder (direct)', () => {
+  let repo: string;
+  beforeEach(() => { repo = mkRepo(); });
+  const direct = (folder: string) => ({ ...project(folder), direct: true });
+
+  it('edits the owner folder itself, needs no approval, and ends with one commit (their own edits saved first, untracked files left alone)', async () => {
+    fs.writeFileSync(path.join(repo, 'a.txt'), 'my edit\n');      // the owner's uncommitted edit
+    fs.writeFileSync(path.join(repo, 'notes.txt'), 'mine\n');     // the owner's untracked file
+    const o = make();
+    const t = o.startTicket(direct(repo), 'Add forgot password link');
+    await o.idle();
+    const fe = runner.of('frontend', 'stage')[0];
+    expect(fe.o.cwd).toBe(repo);                                   // live in the owner's folder: ▶ Run sees it
+    expect(o.find(t.id)!.status).toBe('done');
+    expect(gates()).toEqual(['plan']);                             // the plan gate decided itself; no final gate
+    expect(of('gate.closed').map(g => g.decision)).toEqual(['approved']);
+    const log = git(repo, 'log', '--format=%s');
+    expect(log.split('\n').slice(0, 2)).toEqual(['office: Add forgot password link', 'Save local changes before "Add forgot password link" (Pixel Office)']);
+    expect(git(repo, 'branch', '--list', 'office/*')).toBe('');    // no branch of its own
+    expect(git(repo, 'show', '--name-only', '--format=', 'HEAD').split('\n').sort()).toEqual(['backend.txt', 'ui.txt']);
+    expect(git(repo, 'status', '--porcelain').split('\n')).toEqual(['?? .claude/', '?? notes.txt']); // the office's map is never committed
+    expect(fs.readFileSync(path.join(repo, 'a.txt'), 'utf8')).toBe('my edit\n');
+    const diff = of('ticket.diff').at(-1)!.files.map(f => f.path).sort();
+    expect(diff).toEqual(['backend.txt', 'ui.txt']);
+    expect(pmText()).toContain('Working directly in your folder on main');
+    expect(pmText()).toContain('Committed "office: Add forgot password link"');
+    expect(o.find(t.id)!.workspace).toMatchObject({ inPlace: true, worktree: repo, merged: true });
+    expect(fs.existsSync(workspacePath(dataDir, 'p1', t.id))).toBe(false);
+  });
+
+  it('cancel stops the team but never removes the folder; the edits so far stay (like Claude Code)', async () => {
+    const o = make();
+    runner.script = c => (c.kind === 'stage' && c.o.role === 'backend' ? { hang: true } : undefined);
+    const t = o.startTicket(direct(repo), 'Add forgot password link');
+    await until(() => runner.of('frontend', 'stage')[0]?.ended !== undefined);
+    o.cancel(t.id);
+    await o.idle();
+    expect(o.find(t.id)!.status).toBe('cancelled');
+    expect(fs.existsSync(path.join(repo, '.git'))).toBe(true);
+    expect(fs.readFileSync(path.join(repo, 'ui.txt'), 'utf8')).toBe('frontend\n');
+    expect(git(repo, 'log', '--format=%s')).not.toContain('office:');
+  });
+
+  it('a fix round that changed nothing is noticed in place too (the stuck retry needs a note)', async () => {
+    const o = make();
+    let reviews = 0;
+    runner.script = c => {
+      if (c.kind === 'review') return { result: fence({ approved: ++reviews > 99, issues: [{ role: 'frontend', file: 'ui.txt', note: 'fix' }] }) };
+      if (c.kind === 'bounce') return { result: 'nothing to do' };
+      return undefined;
+    };
+    const t = o.startTicket(direct(repo), 'Add forgot password link');
+    await o.idle();
+    expect(o.find(t.id)!.openGate).toBe('stuck');
+    expect(() => o.decide(t.id, 'stuck', 'retry')).toThrow(/changed no files/);
+  });
+
+  it('a pull-conflict ticket still gets its own worktree on a direct project', async () => {
+    const o = make();
+    const t = o.startTicket(direct(repo), 'Resolve', { mode: 'ticket', pull: [{ repo: '', ref: 'origin/main', files: ['a.txt'] }] });
+    await o.idle();
+    o.decide(t.id, 'plan', 'approved');
+    await o.idle();
+    const w = of('ticket.workspace')[0].workspace;
+    expect(w.worktree).toBe(workspacePath(dataDir, 'p1', t.id));
+    expect(w.inPlace).toBeUndefined();
   });
 });

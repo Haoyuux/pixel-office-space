@@ -54,6 +54,7 @@ export class SimulatedOrchestrator implements Orchestrator {
       agentStates: {}, createdAt: new Date().toISOString(), agentsMode: 'simulated',
       ...(opts.parentTicketId ? { parentTicketId: opts.parentTicketId } : {}),
       ...(opts.mode ? { mode: opts.mode } : {}),
+      ...(opts.pull?.length ? { pull: opts.pull.map(p => ({ ...p, files: [...p.files] })) } : {}),
     };
     const run: Run = { ticket, project, seq: 0, cancels: [], bounces: { review: 0, test: 0 } };
     this.runs.set(ticket.id, run);

@@ -14,6 +14,11 @@ export interface Project {
   model?: ModelChoice;
   /** Autopilot: gates are decided automatically (plan/install/final approved, one stuck retry). */
   autopilot?: boolean;
+  /**
+   * Work in my folder: agents edit the project folder directly (like Claude Code), so ▶ Run shows changes live;
+   * no branch, no approvals, one commit per ticket at the end. Pull-conflict tickets still use a separate worktree.
+   */
+  direct?: boolean;
 }
 export type ModelChoice = 'default' | 'opus' | 'sonnet' | 'haiku' | 'fable';
 export const MODEL_CHOICES: ModelChoice[] = ['default', 'opus', 'sonnet', 'haiku', 'fable'];
@@ -31,9 +36,14 @@ export interface Workspace {
    * (branch/base above mirror the first repo). Absent = single repo (the worktree is the workspace).
    */
   repos?: WorkspaceRepo[];
+  /** Work in my folder: `worktree` is the owner's own folder (never removed); no branch of its own, nothing to merge. */
+  inPlace?: boolean;
+  /** inPlace: files that were already untracked when the ticket started (left out of its diff and commit). */
+  preUntracked?: string[];
 }
 export interface WorkspaceRepo {
   name: string; path: string; branch: string; base: { branch: string; head: string }; detached: boolean; merged?: boolean;
+  preUntracked?: string[];
 }
 export type Stage = 'plan' | 'design' | 'build' | 'review' | 'test' | 'docs' | 'done';
 export type TicketStatus = 'queued' | 'running' | 'waiting' | 'done' | 'failed' | 'cancelled';
@@ -67,7 +77,11 @@ export interface Ticket {
   stopped?: boolean;
   /** Files attached to the request (uploaded via POST /api/projects/:id/attachments). */
   attachments?: Attachment[];
+  /** ⬇ Pull hit a conflict: the ticket's branch starts that merge and the team resolves it. */
+  pull?: PullMerge[];
 }
+/** One repo's conflicted pull: `repo` is the repo name in a multi-repo project ('' otherwise); `ref` e.g. origin/main. */
+export interface PullMerge { repo: string; ref: string; files: string[] }
 /** An uploaded file; `path` is absolute (under the server's data folder, outside every repo). */
 export interface Attachment { id: string; name: string; path: string }
 /** Per-conversation (root ticket) metadata: `<dataDir>/conversations.json`. deleted = soft-deleted (hidden; logs kept). */

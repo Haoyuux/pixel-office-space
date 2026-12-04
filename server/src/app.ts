@@ -2,8 +2,9 @@ import express, { type NextFunction, type Request, type Response } from 'express
 import { createServer, type Server } from 'node:http';
 import { join } from 'node:path';
 import { existsSync, readdirSync } from 'node:fs';
-import { TICKET_MODES, type GateDecision, type GateKind, type Project, type RepoDetection, type ServerEvent, type Snapshot, type Ticket, type TicketMode } from '@office/shared';
+import { isTerminal, TICKET_MODES, type GateDecision, type GateKind, type Project, type PullMerge, type RepoDetection, type ServerEvent, type Snapshot, type Ticket, type TicketMode } from '@office/shared';
 import { ProjectStore, ValidationError, NotFoundError, normalizeFolder, applyGit } from './store';
+import { stageSamples, typicalStageMs, ticketEta, type EtaStage } from './eta';
 import { scaffoldOrExplain } from './scaffold';
 import { guardRequests } from './origin';
 import { Hub } from './hub';
@@ -30,7 +31,7 @@ export interface OfficeOptions {
   dataDir: string; orchestrator: Orchestrator; log: TicketLog; assetsDir?: string;
   /** `GET /api/system/claude` source (tests inject a fake; never the real CLI). */
   claudeSystem?: { status(): Promise<ClaudeStatus> };
-  git?: Pick<typeof realGit, 'isRepo' | 'hasCommit' | 'gitInit'> & Partial<Pick<typeof realGit, 'detectRepos' | 'lsFiles' | 'pushBranch'>>;
+  git?: Pick<typeof realGit, 'isRepo' | 'hasCommit' | 'gitInit'> & Partial<Pick<typeof realGit, 'detectRepos' | 'lsFiles' | 'pushBranch' | 'pullBranch' | 'switchBranch'>>;
   /** Team memory (shared with the claude orchestrator, which reads it into prompts and adds the PM's lessons). */
   memory?: MemoryStore;
   devServers?: DevServers;
@@ -254,20 +255,68 @@ export function createOffice(opts: OfficeOptions): Office {
     res.json(devServers.stop(mustProject(req.params.id).id));
   });
 
+  /** ⬆ Push / ⬇ Pull share one lock per project: never both at once. */
+  const pushing = new Map<string, 'push' | 'pull'>();
+  const gitTargets = (p: Project) => p.repos?.length ? p.repos.map(r => ({ name: r.name, path: r.path })) : [{ name: p.name, path: p.folder }];
+
+  /** ⬇ Pull: the server fetches and merges the remote copy of each repo's checked-out branch with the owner's git login. */
+  app.post('/api/projects/:id/pull', async (req, res, next) => {
+    try {
+      const p = mustProject(req.params.id);
+      const busy = pushing.get(p.id);
+      if (busy) throw new ConflictError(`A ${busy} is already running for this project`);
+      if (orch.merging?.(p.id)) throw new ConflictError('A ticket is merging into your branch right now. Pull again once it is done.');
+      pushing.set(p.id, 'pull');
+      try {
+        const pull = git.pullBranch ?? realGit.pullBranch;
+        const results = [];
+        const multi = !!p.repos?.length;
+        // commitFirst: the owner chose "Commit my changes & pull" after a pull refused their uncommitted changes
+        const commitFirst = req.body?.commitFirst === true;
+        for (const t of gitTargets(p)) results.push({ repo: t.name, ...(await pull(t.path, undefined, { commitFirst })) });
+        // a conflict: the team resolves it in a ticket (Claude agents only; simulated agents can't edit files)
+        const conflicted: PullMerge[] = results.flatMap(r => !r.ok && r.conflicts?.length && r.ref
+          ? [{ repo: multi ? r.repo : '', ref: r.ref, files: r.conflicts }] : []);
+        let ticket: Ticket | undefined;
+        if (conflicted.length && (p.agentsMode ?? 'claude') === 'claude') {
+          const open = [orch.current(p.id), ...orch.queue(p.id)].find(t => t?.pull?.length && t.status !== 'done' && t.status !== 'cancelled' && t.status !== 'failed');
+          ticket = open ?? orch.startTicket(p, pullTicketText(conflicted, multi), { mode: 'ticket', pull: conflicted });
+        }
+        res.json({ ok: results.every(r => r.ok), results, ...(ticket ? { ticket: { id: ticket.id, title: ticket.title } } : {}) });
+      } finally { pushing.delete(p.id); }
+    } catch (e) { next(e); }
+  });
+
   /** ⬆ Push: the server pushes each of the project's repos (its checked-out branch) with the owner's git login. */
-  const pushing = new Set<string>();
   app.post('/api/projects/:id/push', async (req, res, next) => {
     try {
       const p = mustProject(req.params.id);
-      if (pushing.has(p.id)) throw new ConflictError('A push is already running for this project');
-      pushing.add(p.id);
+      const busy = pushing.get(p.id);
+      if (busy) throw new ConflictError(`A ${busy} is already running for this project`);
+      pushing.set(p.id, 'push');
       try {
         const push = git.pushBranch ?? realGit.pushBranch;
-        const targets = p.repos?.length ? p.repos.map(r => ({ name: r.name, path: r.path })) : [{ name: p.name, path: p.folder }];
         const results = [];
-        for (const t of targets) results.push({ repo: t.name, ...(await push(t.path)) });
+        for (const t of gitTargets(p)) results.push({ repo: t.name, ...(await push(t.path)) });
         res.json({ ok: results.every(r => r.ok), results });
       } finally { pushing.delete(p.id); }
+    } catch (e) { next(e); }
+  });
+
+  /** ⎇ Branch: create the named branch from the checked-out commit and switch to it (or switch to it when it exists). */
+  app.post('/api/projects/:id/branch', async (req, res, next) => {
+    try {
+      const p = mustProject(req.params.id);
+      const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+      if (!name) throw new ValidationError('A branch name is required');
+      const busy = pushing.get(p.id);
+      if (busy) throw new ConflictError(`A ${busy} is already running for this project`);
+      const t = orch.current(p.id);
+      if (t && t.mode !== 'ask') throw new ConflictError('A ticket is running on the current branch. Switch branch once it is done (or ask the PM to do it).');
+      const sw = git.switchBranch ?? realGit.switchBranch;
+      const results = [];
+      for (const g of gitTargets(p)) results.push({ repo: g.name, ...(await sw(g.path, name)) });
+      res.json({ ok: results.every(r => r.ok), results });
     } catch (e) { next(e); }
   });
 
@@ -307,6 +356,24 @@ export function createOffice(opts: OfficeOptions): Office {
     if (atts.length) orch.sendMessage(req.params.id, text, atts);
     else orch.sendMessage(req.params.id, text);
     res.json({ ok: true });
+  });
+
+  /**
+   * Progress + expected finish of a live ticket, from this project's past stage times (cached a minute per project,
+   * since it reads every ticket log). Ended tickets get 409.
+   */
+  const typicalCache = new Map<string, { at: number; typical: Record<EtaStage, number>; rough: boolean }>();
+  app.get('/api/tickets/:id/eta', (req, res) => {
+    const t = mustTicket(req.params.id);
+    if (isTerminal(t)) throw new ConflictError('The ticket has ended');
+    const p = mustProject(t.projectId);
+    let c = typicalCache.get(p.id);
+    if (!c || Date.now() - c.at > 60_000) {
+      const samples = stageSamples(log.entries(p.id).filter(e => e.ticket.id !== t.id && e.ticket.agentsMode === 'claude').map(e => e.events));
+      c = { at: Date.now(), typical: typicalStageMs(samples), rough: Object.values(samples).every(s => s.length < 2) };
+      typicalCache.set(p.id, c);
+    }
+    res.json(ticketEta(t, log.find(t.id)?.events ?? [], p.team, c.typical, c.rough, new Date()));
   });
 
   /** ■ Stop: 'stopped' = the running answer/plan ended (done, text so far kept); 'cancelled' = cancelled like Cancel. */
@@ -377,4 +444,12 @@ export function createOffice(opts: OfficeOptions): Office {
   };
 
   return { server, store, hub, setGit, devServers, close() { hub.close(); server.close(); } };
+}
+
+/** The request text of the ticket ⬇ Pull opens on a conflict (the PM plans it; pullConflictRule gives the details). */
+export function pullTicketText(pull: PullMerge[], multi: boolean): string {
+  const files = pull.flatMap(x => x.files.map(f => (multi && x.repo ? `${x.repo}/${f}` : f)));
+  const refs = [...new Set(pull.map(x => x.ref))].join(', ');
+  return `Resolve the merge conflict from ⬇ Pull (${refs}) in ${files.join(', ')}: keep both my local changes and the new remote work, ` +
+    'remove every conflict marker, and make sure the project still builds.';
 }
