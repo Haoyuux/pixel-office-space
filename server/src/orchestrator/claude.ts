@@ -16,6 +16,7 @@ import { MAX_TURNS, ROLE_TOOLS } from '../claude/roles';
 import {
   bouncePrompt, CONTINUE, deliverNotesPrompt, diffSummary, fixJsonPrompt, followUpPrompt, planPrompt, previousContext,
   projectDocsRule, repoContext, reviewPrompt, SHARED_MODULES_RULE, stagePrompt, teamMemoryBlock, testPrompt, withOwnerNotes,
+  unmergedRule,
 } from '../claude/prompts';
 import type { MemoryStore } from '../memory';
 import { Installer, needsApproval, parseInstallRequests } from '../installer';
@@ -28,7 +29,7 @@ export { ConflictError };
 export interface Runner { run(o: RunOptions): Promise<RunResult> }
 export type GitApi = Pick<typeof realGit,
   'isRepo' | 'hasCommit' | 'baseInfo' | 'createWorktree' | 'commitAll' | 'diff' | 'mergeIntoBase' | 'removeWorktree' | 'slug'
-  | 'attachWorktree' | 'branchExists' | 'excludePath' | 'detectRepos'>;
+  | 'attachWorktree' | 'branchExists' | 'excludePath' | 'detectRepos'> & Partial<Pick<typeof realGit, 'mergeBlockers'>>;
 
 export interface ClaudeOrchestratorOptions {
   log: TicketLog;
@@ -393,6 +394,19 @@ export class ClaudeOrchestrator implements Orchestrator {
     return live?.ended || !live ? (this.opts.log.find(id)?.ticket ?? live?.ticket) : live.ticket;
   }
 
+  /**
+   * The conversation's finished-but-unmerged work: the parent's workspace, looking past answered follow-ups (they
+   * have no workspace of their own). Undefined when the work was merged or there is none.
+   */
+  private unmergedWork(run: Run): Workspace | undefined {
+    const seen = new Set<string>();
+    for (let t = run.parent; t && !seen.has(t.id); t = t.answered && t.parentTicketId ? this.parentOf(t) : undefined) {
+      seen.add(t.id);
+      if (t.workspace) return t.workspace.merged ? undefined : t.workspace;
+    }
+    return undefined;
+  }
+
   /** Follow-up: take over the parent's sessions (each role resumes its own) and keep context for a fallback. */
   private inherit(run: Run) {
     const parent = this.parentOf(run.ticket);
@@ -465,6 +479,16 @@ export class ClaudeOrchestrator implements Orchestrator {
       prompt = planPrompt(run.ticket, run.project, readMap(), mode);
       if (note) prompt += `\n\nOwner note on the previous plan:\n<owner-note>\n${note}\n</owner-note>`;
     }
+    const pending = mode !== 'ticket' ? this.unmergedWork(run) : undefined;
+    if (pending) {
+      const rule = unmergedRule(pending.repos?.length ? `branch ${pending.branch} in ${pending.repos.filter(r => !r.merged).map(r => r.name).join(', ')}` : `branch ${pending.branch}`, pending.base.branch);
+      prompt += `
+
+${rule}`;
+      if (fresh) fresh += `
+
+${rule}`;
+    }
     prompt = this.withNotes(run, 'pm', this.ctx(run, prompt));
     if (fresh) fresh = this.ctx(run, fresh);
     const what = mode === 'ask' ? 'answer' : mode === 'auto' ? 'answer or plan' : 'plan';
@@ -472,7 +496,7 @@ export class ClaudeOrchestrator implements Orchestrator {
     const prose = mode === 'ticket' ? undefined : (text: string): PmReply => ({ kind: 'answer', answer: text.trim() });
     const reply = await this.structured(run, 'pm', 'plan', folder, prompt, resume, pmValidator(run.project.team, mode), what, fresh, prose);
     if (reply.memory?.length) run.lessons = [...(run.lessons ?? []), ...reply.memory];
-    if (reply.kind === 'answer') return this.answer(run, reply.answer);
+    if (reply.kind === 'answer') return this.answer(run, reply.answer, reply.merge === true);
     const { projectMap, ...clean } = reply.plan;
     run.plan = clean;
     if (projectMap) run.projectMap = projectMap;
@@ -483,11 +507,30 @@ export class ClaudeOrchestrator implements Orchestrator {
     this.openGate(run, 'plan', clean);
   }
 
-  /** Ask: the PM answered. No gate, no worktree, no other roles; the ticket is done (usage is emitted by finish). */
-  private answer(run: Run, text: string) {
+  /**
+   * Ask: the PM answered. No gate, no worktree, no other roles; the ticket is done (usage is emitted by finish).
+   * `merge`: the owner asked to merge the conversation's unmerged work, so the office merges it now (the owner's
+   * request is the approval; that work already went through its final gate).
+   */
+  private async answer(run: Run, text: string, merge = false) {
     this.alive(run);
     this.message(run, 'pm', text);
     this.emit(run, { type: 'ticket.answered' });
+    const pending = merge ? this.unmergedWork(run) : undefined;
+    if (pending) {
+      const ws = restoreWs(run.project.folder, pending);
+      for (const u of ws.units) {
+        // partly merged before: that repo's work is in its base now; the rest still merges from the old base
+        if (u.merged) u.base = { ...u.base, head: (await this.git.baseInfo(u.repo)).head };
+        delete u.merged;
+      }
+      run.ws = ws;
+      this.workspace(run); // this ticket now owns the work: a later follow-up finds it here
+      this.log(run, 'pm', `Merging ${branchesOf(ws.units)} as asked`);
+      await this.mergeWork(run, ws);
+    } else if (merge) {
+      this.message(run, 'pm', 'There is no unmerged work in this conversation, so there was nothing to merge.');
+    }
     this.finish(run, 'done');
   }
 
@@ -502,8 +545,8 @@ export class ClaudeOrchestrator implements Orchestrator {
       await this.provisionAgents(run);
       return;
     }
-    const pws = run.parent?.workspace;
-    if (pws && !pws.merged) {
+    const pws = this.unmergedWork(run);
+    if (pws) {
       const ws = restoreWs(folder, pws);
       let all = true;
       for (const u of ws.units) if (!(await this.git.branchExists(u.repo, u.branch))) { all = false; break; }
@@ -924,7 +967,12 @@ export class ClaudeOrchestrator implements Orchestrator {
   }
 
   private async approveFinal(run: Run) {
-    const ws = run.ws!;
+    await this.mergeWork(run, run.ws!);
+    this.finish(run, 'done');
+  }
+
+  /** Merge every changed unit into its base (reporting what happened in the feed), then remove the worktrees. */
+  private async mergeWork(run: Run, ws: Ws) {
     const changed: Unit[] = [];
     /** Units whose package.json changed: npm install in the owner's folder once merged (package-lock catches up). */
     const pkg = new Set<Unit>();
@@ -937,7 +985,6 @@ export class ClaudeOrchestrator implements Orchestrator {
     if (!changed.length) {
       this.message(run, 'pm', 'No changes were made — nothing to merge.');
       await this.removeWs(run, ws);
-      this.finish(run, 'done');
       return;
     }
     if (!ws.multi) {
@@ -961,7 +1008,6 @@ export class ClaudeOrchestrator implements Orchestrator {
     }
     for (const u of changed) if (u.merged && pkg.has(u)) await this.runInstall(run, 'pm', u, [], false);
     await this.removeWs(run, ws);
-    this.finish(run, 'done');
   }
 
   /** Stop processes running from inside a ticket folder — only ever under `<dataDir>/wt`. Never throws. */
@@ -1079,8 +1125,8 @@ ${lock.output}`);
         problems.push({ u, reason: 'the repo is not on a branch (detached HEAD)', instructions: manual(u) });
       } else if (info.branch !== u.base.branch) {
         problems.push({ u, reason: `the base branch "${u.base.branch}" is not checked out (currently on "${info.branch}")`, instructions: manual(u) });
-      } else if (!info.clean) {
-        problems.push({ u, reason: 'it has uncommitted changes',
+      } else if (!info.clean && (this.git.mergeBlockers ? await this.git.mergeBlockers(u.repo, u.branch) : true)) {
+        problems.push({ u, reason: 'it has uncommitted changes to files this work changes (or staged changes)',
           instructions: `cd "${u.repo}"\n# commit or stash your changes, then:\ngit checkout ${u.base.branch}\ngit merge --no-ff ${u.branch}` });
       }
     }

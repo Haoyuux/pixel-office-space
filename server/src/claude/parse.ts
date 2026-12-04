@@ -60,8 +60,9 @@ export const testValidator = (team: RoleId[]) => (v: unknown): TestVerdict | nul
 /**
  * The PM's first reply: a plan (today's shape, `"kind": "plan"` optional) or, outside ticket mode, an answer.
  * memory: the PM's lessons for the team memory (added once the ticket/answer completes).
+ * merge: on an answer, the owner asked to merge this conversation's unmerged branch (the office merges it).
  */
-export type PmReply = ({ kind: 'plan'; plan: PlanWithMap } | { kind: 'answer'; answer: string }) & { memory?: string[] };
+export type PmReply = ({ kind: 'plan'; plan: PlanWithMap } | { kind: 'answer'; answer: string; merge?: boolean }) & { memory?: string[] };
 
 /** Optional `"memory"` lessons: ≤ 3 non-empty strings ≤ 200 chars; anything malformed is dropped, never a parse failure. */
 export const lessonsOf = (v: unknown): string[] => Array.isArray(v)
@@ -78,7 +79,9 @@ export const pmValidator = (team: RoleId[], mode: TicketMode) => (v: unknown): P
 
 function pmReply(team: RoleId[], mode: TicketMode, v: unknown): PmReply | null {
   if (mode !== 'ticket' && isObj(v) && v.kind === 'answer') {
-    return typeof v.answer === 'string' && v.answer.trim() ? { kind: 'answer', answer: v.answer.trim() } : null;
+    if (typeof v.answer !== 'string' || !v.answer.trim()) return null;
+    // "merge": true = the owner asked to merge the conversation's unmerged work; the office does it, not the PM
+    return { kind: 'answer', answer: v.answer.trim(), ...(v.merge === true ? { merge: true } : {}) };
   }
   if (mode === 'ask') return null;
   if (isObj(v) && v.kind !== undefined && v.kind !== 'plan') return null;

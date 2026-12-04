@@ -467,7 +467,7 @@ describe('ClaudeOrchestrator', () => {
   it('final approve with a dirty tree → done anyway with merge-pending instructions', async () => {
     const o = make();
     const t = await toFinal(o, repo);
-    fs.writeFileSync(path.join(repo, 'dirty.txt'), 'x');
+    fs.writeFileSync(path.join(repo, 'ui.txt'), 'x');
     const before = git(repo, 'rev-parse', 'HEAD');
     o.decide(t.id, 'final', 'approved');
     await o.idle();
@@ -687,10 +687,10 @@ describe('ClaudeOrchestrator: follow-ups, resume, messages', () => {
 
   async function doneUnmerged(o: ClaudeOrchestrator) {
     const t = await toFinal(o, repo);
-    fs.writeFileSync(path.join(repo, 'dirty.txt'), 'x');
+    fs.writeFileSync(path.join(repo, 'ui.txt'), 'x');
     o.decide(t.id, 'final', 'approved');
     await o.idle();
-    fs.rmSync(path.join(repo, 'dirty.txt'));
+    fs.rmSync(path.join(repo, 'ui.txt'));
     return t;
   }
 
@@ -1030,6 +1030,66 @@ describe('ClaudeOrchestrator: ask vs ticket', () => {
     expect(pm.prompt).toContain('"kind": "answer"');
     expect(o.find(t2.id)!.openGate).toBe('plan');
   });
+
+  it('an uncommitted change to a file the work does not touch no longer blocks the final merge', async () => {
+    const o = make();
+    const t = await toFinal(o, repo);
+    fs.writeFileSync(path.join(repo, 'a.txt'), 'owner edit\n'); // tracked, modified, not in the branch
+    o.decide(t.id, 'final', 'approved');
+    await o.idle();
+    expect(o.find(t.id)!.workspace!.merged).toBe(true);
+    expect(fs.existsSync(path.join(repo, 'ui.txt'))).toBe(true);
+    expect(fs.readFileSync(path.join(repo, 'a.txt'), 'utf8')).toBe('owner edit\n');
+    expect(git(repo, 'diff', '--name-only')).toBe('a.txt');
+  });
+
+  it('owner asks to merge in a later chat turn → the office merges the unmerged work (past answered turns)', async () => {
+    const o = make();
+    // the final merge is skipped: the owner's folder has a change to a file the work also changes
+    const t1 = await toFinal(o, repo);
+    fs.writeFileSync(path.join(repo, 'ui.txt'), 'x');
+    o.decide(t1.id, 'final', 'approved');
+    await o.idle();
+    fs.rmSync(path.join(repo, 'ui.txt'));
+    const branch = o.find(t1.id)!.workspace!.branch;
+    expect(pmText()).toMatch(/Merge pending/);
+    const before = git(repo, 'rev-parse', 'HEAD');
+    // an answered turn in between (no merge asked): nothing merges, the work is still found afterwards
+    runner.script = c => c.o.role === 'pm' && c.kind === 'plan' ? { result: fence({ kind: 'answer', answer: 'It is on the branch.' }) } : undefined;
+    const t2 = o.startTicket(project(repo), 'where is it?', { parentTicketId: t1.id, mode: 'auto' });
+    await o.idle();
+    expect(o.find(t2.id)!.answered).toBe(true);
+    expect(runner.of('pm').at(-1)!.o.prompt).toContain(`Unmerged work: this conversation's finished work is on branch ${branch}`);
+    expect(git(repo, 'rev-parse', 'HEAD')).toBe(before);
+    // the owner says merge: the PM flags it, the office merges
+    runner.script = c => c.o.role === 'pm' && c.kind === 'plan' ? { result: fence({ kind: 'answer', answer: 'Merging it now.', merge: true }) } : undefined;
+    events = [];
+    const t3 = o.startTicket(project(repo), 'ok go merge', { parentTicketId: t2.id, mode: 'auto' });
+    await o.idle();
+    expect(runner.of('pm').at(-1)!.o.prompt).toContain('Unmerged work');
+    expect(o.find(t3.id)!.status).toBe('done');
+    expect(git(repo, 'log', '-1', '--format=%s')).toBe(`Merge ${branch} (Pixel Office)`);
+    expect(fs.existsSync(path.join(repo, 'ui.txt'))).toBe(true);
+    expect(pmText()).toContain(`Merged ${branch} into main.`);
+    expect(o.find(t3.id)!.workspace).toMatchObject({ branch, merged: true });
+    // merged now: the next turn is not told about unmerged work
+    runner.script = c => c.o.role === 'pm' && c.kind === 'plan' ? { result: fence({ kind: 'answer', answer: 'Done.' }) } : undefined;
+    o.startTicket(project(repo), 'thanks', { parentTicketId: t3.id, mode: 'auto' });
+    await o.idle();
+    expect(runner.of('pm').at(-1)!.o.prompt).not.toContain('Unmerged work');
+  });
+
+  it('merge asked with nothing unmerged → the PM says so, nothing changes', async () => {
+    const o = make();
+    runner.script = c => c.o.role === 'pm' && c.kind === 'plan' ? { result: fence({ kind: 'answer', answer: 'Merging.', merge: true }) } : undefined;
+    const before = git(repo, 'rev-parse', 'HEAD');
+    const t = o.startTicket(project(repo), 'merge it', { mode: 'auto' });
+    await o.idle();
+    expect(o.find(t.id)!.status).toBe('done');
+    expect(runner.of('pm')[0].o.prompt).not.toContain('Unmerged work');
+    expect(pmText()).toMatch(/nothing to merge/);
+    expect(git(repo, 'rev-parse', 'HEAD')).toBe(before);
+  });
 });
 
 // real git in two repos per test: slower than the single-repo cases, especially when the suites run in parallel
@@ -1180,7 +1240,7 @@ describe('ClaudeOrchestrator: multi-repo projects', { timeout: 30_000 }, () => {
     o.decide(t.id, 'plan', 'approved');
     await o.idle();
     const heads = [git(fe, 'rev-parse', 'HEAD'), git(be, 'rev-parse', 'HEAD')];
-    fs.writeFileSync(path.join(be, 'dirty.txt'), 'x');
+    fs.writeFileSync(path.join(be, 'api.txt'), 'x');
     o.decide(t.id, 'final', 'approved');
     await o.idle();
     expect(o.find(t.id)!.status).toBe('done');
@@ -1354,10 +1414,10 @@ describe('ClaudeOrchestrator: multi-repo projects', { timeout: 30_000 }, () => {
     writes();
     o.decide(t1.id, 'plan', 'approved');
     await o.idle();
-    fs.writeFileSync(path.join(fe, 'dirty.txt'), 'x');
+    fs.writeFileSync(path.join(fe, 'ui.txt'), 'x');
     o.decide(t1.id, 'final', 'approved');
     await o.idle();
-    fs.rmSync(path.join(fe, 'dirty.txt'));
+    fs.rmSync(path.join(fe, 'ui.txt'));
     const pw = o.find(t1.id)!.workspace!;
     expect(fs.existsSync(pw.worktree)).toBe(false);
     const t2 = o.startTicket(project(parent), 'More', { parentTicketId: t1.id });
